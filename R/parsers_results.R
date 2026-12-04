@@ -227,6 +227,10 @@ parse_assembly_fasta <- function(content) {
 
   list(
     contigs     = length(lens),
+    # Conteo por umbral de longitud: el total incluye contigs muy cortos
+    # (BV-BRC conserva todo lo >= 300 pb); los revisores suelen pedir >= 500 pb / >= 1 kb
+    contigs_500 = sum(lens >= 500,  na.rm = TRUE),
+    contigs_1kb = sum(lens >= 1000, na.rm = TRUE),
     n50_kb      = if (!is.na(n50)) round(n50 / 1000, 1) else NA,
     total_mb    = round(total / 1e6, 2),
     gc          = if (nchar(bases) > 0) round(100 * n_gc / nchar(bases), 1) else NA,
@@ -234,6 +238,18 @@ parse_assembly_fasta <- function(content) {
     profundidad = if (length(covs)) round(stats::median(covs), 1) else NA,
     n_ambiguas  = n_n
   )
+}
+
+# ---- Columnas de la tabla de Ensamblado ----
+# Asegura que la tabla tenga las columnas de conteo por umbral (al final, para
+# no mover las existentes). Las tablas de sesiones guardadas antes de añadirlas
+# no las traen y rbind() fallaría al mezclar filas viejas y nuevas.
+ENS_COLS_EXTRA <- c("Contigs_500pb", "Contigs_1kb")
+ens_normalizar <- function(df) {
+  if (!is.data.frame(df)) return(df)
+  for (cc in ENS_COLS_EXTRA)
+    if (!cc %in% names(df)) df[[cc]] <- rep(NA_real_, nrow(df))
+  df
 }
 
 # ---- Assembly2 / QUAST report ----
@@ -266,6 +282,8 @@ parse_assembly <- function(content) {
 
   list(
     contigs  = as.integer(gn("# contigs", "# contigs (>= 0 bp)")),
+    contigs_500 = as.integer(gn("# contigs (>= 500 bp)")),
+    contigs_1kb = as.integer(gn("# contigs (>= 1000 bp)")),
     n50_kb   = if (!is.na(n50))   round(n50   / 1000, 1) else NA,
     total_mb = if (!is.na(total)) round(total / 1e6,  2) else NA,
     gc       = gn("GC (%)"),

@@ -26,7 +26,9 @@ server <- function(input, output, session) {
                                stringsAsFactors=FALSE),
     ensamblado   = data.frame(Muestra=character(),Cobertura=numeric(),
                                Profundidad=numeric(),Contigs=numeric(),N50_kb=numeric(),
-                               Tamano_Mb=numeric(),GC=numeric(),stringsAsFactors=FALSE),
+                               Tamano_Mb=numeric(),GC=numeric(),
+                               Contigs_500pb=numeric(),Contigs_1kb=numeric(),
+                               stringsAsFactors=FALSE),
     mlst         = data.frame(Muestra=character(),ST=character(),Alelos=character(),
                                Esquema=character(),stringsAsFactors=FALSE),
     alineamiento = data.frame(Par=character(),Herramienta=character(),
@@ -514,6 +516,14 @@ server <- function(input, output, session) {
     })
   })
 
+  # Tablas de ensamblado restauradas de sesiones antiguas: añadir las columnas
+  # de conteo por umbral si no las traen.
+  observe({
+    df <- rv$ensamblado
+    if (is.data.frame(df) && !all(ENS_COLS_EXTRA %in% names(df)))
+      rv$ensamblado <- ens_normalizar(df)
+  })
+
   # ── Auto-sincronizar e importar resultados listos ─────────
   # Registra en rv$jobs los resultados válidos del workspace y descarga
   # los que aún no tengan datos. Así, al reconectarse, la app muestra
@@ -523,10 +533,18 @@ server <- function(input, output, session) {
     if (is.null(tok) || is.null(user)) return(invisible(NULL))
     n_new <- tryCatch(bvbrc_sync_registry(tok, user), error = function(e) 0L)
 
+    # Ensamblados cuya fila está vacía o sin los conteos por umbral (importados
+    # antes de existir esas columnas, o con el parseo fallido): se re-importan.
+    ens_now <- ens_normalizar(isolate(rv$ensamblado))
+    ens_incompleto <- function(j) {
+      if (!isTRUE(j$tool == "Assembly2")) return(FALSE)
+      fila <- ens_now[ens_now$Muestra == (j$muestra %||% ""), , drop = FALSE]
+      nrow(fila) == 0 || any(is.na(fila$Contigs)) || any(is.na(fila$Contigs_1kb))
+    }
     pend <- Filter(function(j)
       isTRUE(j$platform == "bvbrc") &&
       j$status %in% c("completed","FINISHED","ok","done") &&
-      is.null(isolate(rv$job_results)[[j$job_id]]),
+      (is.null(isolate(rv$job_results)[[j$job_id]]) || ens_incompleto(j)),
       isolate(rv$jobs))
     if (!length(pend)) {
       if (isTRUE(n_new > 0))
@@ -698,10 +716,24 @@ server <- function(input, output, session) {
     rv$fastq_dir    <- st$fastq_dir
     rv$fastq_files  <- st$fastq_files  %||% rv$fastq_files
     rv$completados  <- st$completados  %||% rv$completados
+    rv$auto_pipe    <- st$auto_pipe    %||% rv$auto_pipe
 
     s <- state_summary(st)
     rv$pending_restore <- NULL
     removeModal()
+
+    # Pipeline automático: si estaba en curso al cerrarse la app, se retoma
+    # solo (el motor corre en cada ciclo de sondeo mientras active == TRUE).
+    ap_rest <- rv$auto_pipe
+    if (isTRUE(ap_rest$active)) {
+      alog("OK", "[PIPE] Pipeline automático RETOMADO tras reinicio",
+           paste0("Muestras: ", paste(ap_rest$samples, collapse = ", "),
+                  "\nLas etapas pendientes se enviarán en los próximos ciclos."))
+      showNotification(
+        tagList(icon("robot"), " Pipeline automático retomado — ",
+                length(ap_rest$samples), " muestra(s)."),
+        type = "message", duration = 10)
+    }
 
     alog("OK", "Sesión restaurada desde disco",
          paste0("Jobs recuperados: ", s$n_jobs,
@@ -1875,7 +1907,7 @@ server <- function(input, output, session) {
 
   observeEvent(input$add_ensamblado, {
     req(input$ens_muestra)
-    rv$ensamblado <- rbind(rv$ensamblado, data.frame(Muestra=input$ens_muestra,Cobertura=input$ens_cobert,Profundidad=input$ens_prof,Contigs=input$ens_contigs,N50_kb=input$ens_n50,Tamano_Mb=input$ens_tam,GC=input$ens_gc,stringsAsFactors=FALSE))
+    rv$ensamblado <- rbind(ens_normalizar(rv$ensamblado), ens_normalizar(data.frame(Muestra=input$ens_muestra,Cobertura=input$ens_cobert,Profundidad=input$ens_prof,Contigs=input$ens_contigs,N50_kb=input$ens_n50,Tamano_Mb=input$ens_tam,GC=input$ens_gc,stringsAsFactors=FALSE)))
     showNotification(paste("Muestra",input$ens_muestra,"agregada."),type="message",duration=3)
   })
   output$tabla_ensamblado <- renderDT({
@@ -2661,10 +2693,18 @@ server <- function(input, output, session) {
       if (isTRUE(kp$success)) return(kp)
     }
 
+    # Los patrones van en orden de PRIORIDAD: se devuelve el archivo que
+    # coincida con el primero que tenga coincidencia. Antes se unían con "|"
+    # y ganaba el primer archivo de la lista: si BV-BRC listaba
+    # AssemblyReport.html antes que contigs.fasta, se parseaba el HTML y la
+    # fila de ensamblado quedaba vacía.
     pick_content <- function(patterns_pick) {
       if (!length(contents)) return("")   # evita "subíndice fuera de los límites"
-      idx <- grep(paste(patterns_pick, collapse="|"), names(contents), ignore.case=TRUE)
-      if (length(idx)) contents[[idx[1]]] else contents[[1]]
+      for (p in patterns_pick) {
+        idx <- grep(p, names(contents), ignore.case = TRUE)
+        if (length(idx)) return(contents[[idx[1]]])
+      }
+      contents[[1]]
     }
 
     parsed <- switch(job$tool,
@@ -2811,8 +2851,11 @@ server <- function(input, output, session) {
       row <- data.frame(Muestra=m, Cobertura=NA,
         Profundidad=d$profundidad %||% NA,
         Contigs=d$contigs %||% NA, N50_kb=d$n50_kb %||% NA,
-        Tamano_Mb=d$total_mb %||% NA, GC=d$gc %||% NA, stringsAsFactors=FALSE)
-      rv$ensamblado <- rbind(rv$ensamblado[rv$ensamblado$Muestra != m, ], row)
+        Tamano_Mb=d$total_mb %||% NA, GC=d$gc %||% NA,
+        Contigs_500pb=d$contigs_500 %||% NA, Contigs_1kb=d$contigs_1kb %||% NA,
+        stringsAsFactors=FALSE)
+      ens_prev <- ens_normalizar(rv$ensamblado)
+      rv$ensamblado <- rbind(ens_prev[ens_prev$Muestra != m, ], row)
     } else if (parsed$type == "anotacion" && !is.null(parsed$data)) {
       d <- parsed$data
       if (!is.na(d$cds %||% NA)) {
@@ -3126,8 +3169,10 @@ server <- function(input, output, session) {
         if (is.null(d))
           return(div(class="alert alert-warning", "No se pudo parsear el reporte QUAST."))
         df <- data.frame(
-          Métrica = c("N° Contigs","N50 (kb)","Tamaño total (Mb)","GC (%)","Contig mayor (bp)"),
-          Valor   = c(d$contigs%||%"?", d$n50_kb%||%"?", d$total_mb%||%"?",
+          Métrica = c("N° Contigs","N° Contigs ≥ 500 pb","N° Contigs ≥ 1 kb",
+                      "N50 (kb)","Tamaño total (Mb)","GC (%)","Contig mayor (bp)"),
+          Valor   = c(d$contigs%||%"?", d$contigs_500%||%"?", d$contigs_1kb%||%"?",
+                      d$n50_kb%||%"?", d$total_mb%||%"?",
                       d$gc%||%"?", d$largest%||%"?"),
           stringsAsFactors=FALSE)
         tagList(
@@ -3479,15 +3524,30 @@ server <- function(input, output, session) {
     tool %in% (isolate(rv$auto_pipe)$submitted[[m]] %||% character(0))
   }
   pipe_mark_submitted <- function(m, tool) {
-    ap <- rv$auto_pipe
+    ap <- isolate(rv$auto_pipe)
     ap$submitted[[m]] <- unique(c(ap$submitted[[m]] %||% character(0), tool))
     rv$auto_pipe <- ap
+    # Guardar de inmediato: si la app se cierra a mitad del envío, al
+    # retomar no se re-envía lo que ya salió.
+    tryCatch(isolate(state_save(rv)), error = function(e) NULL)
+  }
+
+  # Listar la carpeta de salida de un job: primero la oculta ".<nombre>"
+  # (donde BV-BRC deja los archivos) y, si está vacía, "<nombre>".
+  pipe_ls_salida <- function(tok, user, nombre) {
+    for (d in c(paste0(".", nombre), nombre)) {
+      ls <- tryCatch(bvbrc_ls(tok, paste0(ws_out(user), "/", d)),
+                     error = function(e) list(success = FALSE))
+      if (isTRUE(ls$success) && length(ls$files)) return(ls)
+    }
+    list(success = FALSE, files = list())
   }
 
   # Buscar el archivo de contigs dentro de la salida de un ensamblado
   pipe_find_contigs <- function(tok, user, m) {
-    out_dir <- paste0(ws_out(user), "/assembly_", m)
-    ls <- tryCatch(bvbrc_ls(tok, out_dir), error = function(e) list(success = FALSE))
+    # BV-BRC guarda los archivos de salida en la carpeta oculta ".<nombre>";
+    # "<nombre>" a secas es el objeto job_result y se lista vacío.
+    ls <- pipe_ls_salida(tok, user, paste0("assembly_", m))
     if (!isTRUE(ls$success) || !length(ls$files)) return(NULL)
     is_contig <- function(f) {
       identical(tolower(f$type %||% ""), "contigs") ||
@@ -3513,8 +3573,15 @@ server <- function(input, output, session) {
 
   # Extraer el genome_id del resultado de una anotación
   pipe_find_genome_id <- function(tok, user, m) {
-    out_dir <- paste0(ws_out(user), "/annotation_", m)
-    ls <- tryCatch(bvbrc_ls(tok, out_dir), error = function(e) list(success = FALSE))
+    # 0) el objeto job_result de la anotación trae "genome_id" : "<taxid>.<n>"
+    g0 <- tryCatch(bvbrc_get_file(tok, paste0(ws_out(user), "/annotation_", m)),
+                   error = function(e) list(success = FALSE))
+    if (isTRUE(g0$success)) {
+      v <- regmatches(g0$content,
+                      regexpr("\"genome_id\"\\s*:\\s*\"[0-9]+\\.[0-9]+\"", g0$content))
+      if (length(v) && nchar(v)) return(regmatches(v, regexpr("[0-9]+\\.[0-9]+", v)))
+    }
+    ls <- pipe_ls_salida(tok, user, paste0("annotation_", m))
     if (!isTRUE(ls$success) || !length(ls$files)) return(NULL)
     # 1) nombre de archivo/carpeta con patrón genome_id  <taxid>.<n>
     for (f in ls$files) {
@@ -3719,13 +3786,12 @@ server <- function(input, output, session) {
           pipe_submit(tok, user, tool, waveA[[tool]], m, paste0("[Auto] ", tool, " — ", m))
       }
 
-      # Ola A (Galaxy) — Taxonomía con Kraken2
-      if (!pipe_is_submitted(m, "kraken2") && !pipe_galaxy_done("kraken2", m))
-        pipe_submit_kraken2(m)
-
       # Ola B — Anotación tras ensamblado
       if (done("Assembly2", m) && !pipe_is_submitted(m, "Annotation") &&
           !done("Annotation", m)) {
+        # Releer: los envíos de este mismo ciclo ya modificaron rv$auto_pipe;
+        # escribir la copia vieja borraba sus marcas y provocaba re-envíos.
+        ap <- isolate(rv$auto_pipe)
         contigs <- ap$contigs[[m]] %||% pipe_find_contigs(tok, user, m)
         if (!is.null(contigs)) {
           ap$contigs[[m]] <- contigs; rv$auto_pipe <- ap
@@ -3736,6 +3802,24 @@ server <- function(input, output, session) {
           alog("INFO", paste0("[PIPE] Esperando contigs del ensamblado: ", m))
         }
       }
+    }
+
+    # ── Etapas en Galaxy (Kraken2 y MLST) ──
+    # Van DESPUÉS de enviar todo lo de BV-BRC y como máximo UNA subida por
+    # ciclo: cada subida a Galaxy bloquea la app varios minutos y, hechas
+    # todas seguidas, la dejaban congelada más de una hora (parecía colgada).
+    galaxy_cupo <- 1L
+    for (m in ap$samples) {
+      if (galaxy_cupo < 1L) break
+      if (is.null((ap$ws[[m]] %||% list())$r1)) next
+      ap <- isolate(rv$auto_pipe)
+
+      # Ola A (Galaxy) — Taxonomía con Kraken2
+      if (!pipe_is_submitted(m, "kraken2") && !pipe_galaxy_done("kraken2", m)) {
+        galaxy_cupo <- galaxy_cupo - 1L
+        pipe_submit_kraken2(m)
+        next
+      }
 
       # Ola C — MLST (Galaxy) tras el ensamblado: usa los contigs
       if (done("Assembly2", m) && !pipe_is_submitted(m, "mlst") &&
@@ -3743,6 +3827,7 @@ server <- function(input, output, session) {
         ctg <- ap$contigs[[m]] %||% pipe_find_contigs(tok, user, m)
         if (!is.null(ctg)) {
           ap$contigs[[m]] <- ctg; rv$auto_pipe <- ap
+          galaxy_cupo <- galaxy_cupo - 1L
           pipe_submit_mlst(m, ctg)
         } else {
           alog("INFO", paste0("[PIPE] Esperando contigs para MLST: ", m))
@@ -3752,6 +3837,19 @@ server <- function(input, output, session) {
 
     # ── Ola D — global: filogenia + comparativa (una sola vez) ──
     ap <- isolate(rv$auto_pipe)   # releer por si genome_ids cambió
+    # Recoger el genome_id de cada anotación terminada: sin esto genome_ids
+    # quedaba siempre vacío y la filogenia/comparativa nunca se lanzaban.
+    gid_nuevo <- FALSE
+    for (m in ap$samples) {
+      if (done("Annotation", m) && is.null(ap$genome_ids[[m]])) {
+        gid <- tryCatch(pipe_find_genome_id(tok, user, m), error = function(e) NULL)
+        if (!is.null(gid)) {
+          ap$genome_ids[[m]] <- gid; gid_nuevo <- TRUE
+          alog("INFO", paste0("[PIPE] genome_id de ", m, ": ", gid))
+        }
+      }
+    }
+    if (gid_nuevo) rv$auto_pipe <- ap
     all_annot_done <- length(ap$samples) > 0 &&
       all(vapply(ap$samples, function(m) done("Annotation", m), logical(1)))
     gids <- unique(unlist(ap$genome_ids, use.names = FALSE))
@@ -3800,7 +3898,10 @@ server <- function(input, output, session) {
   observe({
     poll_timer()
     if (isTRUE(isolate(rv$auto_pipe)$active))
-      tryCatch(pipe_tick(), error = function(e)
+      # isolate(): el motor solo debe dispararse con el temporizador. Sin él,
+      # cada cambio que el propio motor hace (rv$jobs, rv$auto_pipe) lo
+      # re-disparaba en cadena dentro del mismo ciclo y la app no respondía.
+      tryCatch(isolate(pipe_tick()), error = function(e)
         alog("ERROR", "[PIPE] Error en el motor del pipeline", conditionMessage(e)))
   })
 
@@ -3831,28 +3932,42 @@ server <- function(input, output, session) {
     # Sincronizar registro con el workspace (evita re-analizar lo ya hecho)
     tryCatch(bvbrc_sync_registry(tok, user), error = function(e) NULL)
 
+    # FASTQ que ya están en el workspace: si nombre y tamaño coinciden con el
+    # archivo local no se vuelven a subir (antes se re-subía todo en cada
+    # arranque). Un archivo incompleto (tamaño distinto) sí se re-sube.
+    ws_up_dir <- paste0(ws_home(user), "/.fastq_uploads")
+    ya_ws <- tryCatch(bvbrc_ls(tok, ws_up_dir), error = function(e) list(success = FALSE))
+    ws_sizes <- if (isTRUE(ya_ws$success) && length(ya_ws$files))
+      setNames(vapply(ya_ws$files, function(f) as.numeric(f$size %||% 0), numeric(1)),
+               vapply(ya_ws$files, function(f) as.character(f$name), character(1)))
+      else numeric(0)
+    subir_o_reusar <- function(local, m, etq) {
+      if (is.null(local) || !file.exists(local)) return(NULL)
+      nm <- basename(local)
+      if (nm %in% names(ws_sizes) && isTRUE(ws_sizes[[nm]] == file.size(local))) {
+        alog("INFO", paste0("[PIPE] ", etq, " ya está en BV-BRC, no se re-sube: ", m), nm)
+        return(paste0(ws_up_dir, "/", nm))
+      }
+      up <- tryCatch(bvbrc_upload_file(tok, user, local),
+                     error = function(e) list(success = FALSE, error = e$message))
+      if (isTRUE(up$success)) return(up$ws_path)
+      alog("WARN", paste0("[PIPE] Upload ", etq, " falló: ", m), up$error %||% "")
+      NULL
+    }
+
     ws_map <- list()
     for (m in muestras) {
-      # Si ya corrió FastqUtils, el upload ya existe → ruta determinista
-      det_r1 <- paste0(ws_home(user), "/.fastq_uploads/", m, "_R1.fastq.gz")
-      if (!is.null(bvbrc_get_done_job(rv$jobs, "FastqUtils", m))) {
-        ws_map[[m]] <- list(r1 = det_r1, r2 = NULL)
-        alog("INFO", paste0("[PIPE] Reutilizando upload existente: ", m), det_r1)
-        next
-      }
       sfiles <- get_sample_files(m)
       r1 <- sfiles$r1; r2 <- sfiles$r2
-      ws_r1 <- det_r1; ws_r2 <- NULL
-      if (!is.null(r1) && file.exists(r1)) {
-        up1 <- tryCatch(bvbrc_upload_file(tok, user, r1),
-                        error = function(e) list(success = FALSE, error = e$message))
-        if (isTRUE(up1$success)) ws_r1 <- up1$ws_path
-        else alog("WARN", paste0("[PIPE] Upload R1 falló: ", m), up1$error %||% "")
-        if (!is.null(r2) && file.exists(r2) && !identical(r2, r1)) {
-          up2 <- tryCatch(bvbrc_upload_file(tok, user, r2),
-                          error = function(e) list(success = FALSE, error = e$message))
-          if (isTRUE(up2$success)) ws_r2 <- up2$ws_path
-        }
+      ws_r1 <- subir_o_reusar(r1, m, "R1")
+      ws_r2 <- if (!is.null(ws_r1) && !is.null(r2) && !identical(r2, r1))
+                 subir_o_reusar(r2, m, "R2") else NULL
+      if (is.null(ws_r1)) {
+        # Sin archivo local (o subida fallida): ruta determinista de respaldo
+        ws_r1 <- paste0(ws_up_dir, "/", m, "_R1.fastq.gz")
+        if (is.null(bvbrc_get_done_job(rv$jobs, "FastqUtils", m)))
+          alog("ERROR", paste0("[PIPE] Sin R1 disponible en BV-BRC para: ", m),
+               "Revisa el archivo local y vuelve a iniciar el pipeline para reintentar la subida.")
       }
       ws_map[[m]] <- list(r1 = ws_r1, r2 = ws_r2)
     }

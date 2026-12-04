@@ -270,8 +270,14 @@ bvbrc_result_ok <- function(token, ws_result_path) {
 
 # ---- Estado del job ----
 bvbrc_job_status <- function(token, task_id) {
+  # query_tasks([ids]) devuelve { "<id>": {status, app, parameters, ...} }.
+  # Antes se llamaba a query_task_summary, que NO recibe ids y devuelve solo
+  # los totales de la cuenta ({completed: N, failed: N, ...}): la respuesta se
+  # interpretaba siempre como "queued" y ningún job de BV-BRC pasaba a
+  # completado mientras la app estaba abierta.
+  task_id <- as.character(task_id)
   body <- list(
-    method  = "AppService.query_task_summary",
+    method  = "AppService.query_tasks",
     params  = list(list(task_id)),
     version = "1.1",
     id      = "1"
@@ -296,7 +302,7 @@ bvbrc_job_status <- function(token, task_id) {
       parsed <- tryCatch(jsonlite::fromJSON(raw, simplifyVector = FALSE), error = \(e) list())
       tasks  <- parsed$result[[1]]
       if (!is.null(tasks) && length(tasks) > 0) {
-        t <- tasks[[1]]
+        t <- tasks[[task_id]] %||% tasks[[1]]
         if (!is.list(t)) {
           list(success = TRUE, status = "queued",
                log_det = paste0("query_task_summary HTTP ", st,
