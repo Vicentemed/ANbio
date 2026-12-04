@@ -170,8 +170,14 @@ cat("**Criterios:** Cobertura ≥ 95% | Profundidad ≥ 30X | Contigs < 200 | N5
 
 ```{r tabla_ensamblado, eval=("ensamblado" %in% d$secciones)}
 if (!is.null(d$ensamblado) && nrow(d$ensamblado) > 0) {
+  ens_nombres <- c(Muestra = "Muestra", Cobertura = "Cobertura (%)",
+                   Profundidad = "Profundidad (X)", Contigs = "Contigs",
+                   N50_kb = "N50 (kb)", Tamano_Mb = "Tamaño (Mb)", GC = "GC (%)",
+                   Contigs_500pb = "Contigs ≥ 500 pb", Contigs_1kb = "Contigs ≥ 1 kb")
+  ens_cols <- ifelse(names(d$ensamblado) %in% names(ens_nombres),
+                     ens_nombres[names(d$ensamblado)], names(d$ensamblado))
   kable(d$ensamblado,
-        col.names = c("Muestra","Cobertura (%)","Profundidad (X)","Contigs","N50 (kb)","Tamaño (Mb)","GC (%)"),
+        col.names = unname(ens_cols),
         digits = 2) %>%
     kable_styling(bootstrap_options = c("striped","hover","bordered"), full_width = TRUE) %>%
     column_spec(2, background = ifelse(!is.na(d$ensamblado$Cobertura) & d$ensamblado$Cobertura >= 95,

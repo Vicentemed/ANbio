@@ -16,11 +16,19 @@ dir.create(SESSION_STATE_DIR, showWarnings = FALSE, recursive = TRUE)
 # para mantener el archivo pequeño (sólo metadatos y parsed).
 state_save <- function(rv) {
   tryCatch({
+    # Mientras haya una sesión guardada esperando a que el usuario decida
+    # (modal Restaurar / Nueva sesión), NO sobrescribirla con el estado vacío
+    # de la sesión recién abierta.
+    if (!is.null(rv$pending_restore)) return(invisible(NULL))
+
     # Versión slim de job_results: sin el campo "contents" (strings grandes)
     jr_slim <- lapply(rv$job_results, function(r) {
       r[setdiff(names(r), "contents")]
     })
 
+    # Escritura atómica: si R se cierra a media escritura, el archivo anterior
+    # queda intacto (un .rds truncado se descartaba y se perdía la sesión).
+    tmp <- paste0(SESSION_STATE_FILE, ".tmp")
     saveRDS(list(
       saved_at     = Sys.time(),
       version      = "1.1",
@@ -38,8 +46,15 @@ state_save <- function(rv) {
       fastq_dir    = rv$fastq_dir,
       fastq_files  = rv$fastq_files,
       completados  = rv$completados,
-      bvbrc_user   = rv$bvbrc_user
-    ), SESSION_STATE_FILE)
+      bvbrc_user   = rv$bvbrc_user,
+      # Pipeline automático: sin esto, al reiniciar la app el pipeline quedaba
+      # inactivo y las muestras pendientes nunca se enviaban.
+      auto_pipe    = rv$auto_pipe
+    ), tmp)
+    if (!file.rename(tmp, SESSION_STATE_FILE)) {
+      file.copy(tmp, SESSION_STATE_FILE, overwrite = TRUE)
+      unlink(tmp)
+    }
   }, error = function(e) warning("state_save: ", e$message))
   invisible(NULL)
 }
