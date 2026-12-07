@@ -531,12 +531,48 @@ parse_genome_comparison <- function(content) {
     sum(vapply(hits, function(i)
       length(x) >= i && nchar(trimws(x[i])) > 0, logical(1))), integer(1))
   n_comp <- length(hits)
+  # Identificador de cada gen de referencia: permite combinar varios lotes
+  # que comparten la misma referencia.
+  kcol <- which(hdr == "ref_genome_patric_id")[1]
+  keys <- if (!is.na(kcol))
+            vapply(p, function(x) if (length(x) >= kcol) trimws(x[kcol]) else "", character(1))
+          else as.character(seq_along(datos))
+  if (any(!nchar(keys)) || anyDuplicated(keys)) keys <- as.character(seq_along(datos))
   list(
     total      = length(datos),                 # genes del genoma de referencia
     core       = sum(pres == n_comp),           # presentes en todos
     accesorios = sum(pres > 0 & pres < n_comp), # en algunos
     unicos     = sum(pres == 0),                # solo en la referencia
-    n_genomas  = n_comp + 1L
+    n_genomas  = n_comp + 1L,
+    n_comp     = n_comp,
+    keys       = keys,                          # gen de referencia por fila
+    pres       = pres                           # nº de genomas con hit, por gen
+  )
+}
+
+# ---- Combinar comparativas por lotes (misma referencia) ----
+# lotes: lista de list(keys, pres, n_comp), una por job de GenomeComparison.
+# Suma, gen a gen, en cuántos genomas hay hit entre todos los lotes y
+# recalcula core / accesorios / únicos sobre el total de genomas.
+combinar_comparativas <- function(lotes) {
+  lotes <- Filter(function(l) !is.null(l$keys) && length(l$keys) == length(l$pres) &&
+                    length(l$keys) > 0, lotes)
+  if (!length(lotes)) return(NULL)
+  keys <- lotes[[1]]$keys
+  tot  <- integer(length(keys)); n <- 0L
+  for (l in lotes) {
+    pr <- l$pres[match(keys, l$keys)]
+    pr[is.na(pr)] <- 0L
+    tot <- tot + as.integer(pr)
+    n   <- n + as.integer(l$n_comp)
+  }
+  list(
+    total      = length(keys),
+    core       = sum(tot == n),
+    accesorios = sum(tot > 0 & tot < n),
+    unicos     = sum(tot == 0),
+    n_genomas  = n + 1L,
+    n_lotes    = length(lotes)
   )
 }
 
@@ -576,5 +612,8 @@ parse_newick <- function(content) {
   nwk <- paste(lines[!grepl("^#|^\\[", lines)], collapse = "")
   nwk <- trimws(nwk)
   if (nchar(nwk) == 0) return(NULL)
+  # Debe ser Newick de verdad: "( ... );". Si el job no generó árbol, el
+  # archivo recibido es otro (p. ej. genesPerGenome.txt) y no debe mostrarse.
+  if (!grepl("^\\(.*;$", nwk)) return(NULL)
   nwk
 }

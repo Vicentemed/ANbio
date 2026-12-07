@@ -355,6 +355,11 @@ ui <- dashboardPage(
       .sj-err  .sj-icon{color:#f1948a}
       .sj-err  .sj-label{color:#f1948a}
       .skin-blue .sidebar-menu>li>a>.badge{min-width:36px;text-align:center;font-size:10px;padding:2px 5px}
+      .etapa-play{display:inline-block;margin-left:8px;width:20px;height:20px;line-height:20px;text-align:center;border-radius:50%;background:#e67e22;color:#fff;font-size:9px;cursor:pointer;vertical-align:middle}
+      .etapa-play:hover{background:#f39c12;box-shadow:0 0 0 3px rgba(243,156,18,.35)}
+      .etapa-play .fa,.etapa-play i{width:auto!important;margin:0}
+      .etapa-play.etapa-bloq{background:transparent;color:#7f8c8d;font-size:11px;cursor:help}
+      .etapa-play.etapa-bloq:hover{background:transparent;box-shadow:none;color:#bdc3c7}
     "))),
 
     # Modal de credenciales
@@ -416,13 +421,28 @@ ui <- dashboardPage(
                           "Ejecutar las 9 etapas"),
                   textInput("wiz_organismo", NULL, value = "Acinetobacter baumannii",
                             placeholder = "Organismo (nombre científico)"),
-                  actionButton("wiz_iniciar",
-                               tagList(icon("rocket"), " Iniciar análisis completo"),
-                               class = "btn-warning btn-lg", style = "width:100%;font-weight:bold;"),
-                  br(), br(),
-                  uiOutput("wiz_estado")
+                  fluidRow(
+                    column(9, style = "padding-right:4px;",
+                      actionButton("wiz_iniciar",
+                                   tagList(icon("rocket"), " Iniciar análisis completo"),
+                                   class = "btn-warning btn-lg", style = "width:100%;font-weight:bold;")),
+                    column(3, style = "padding-left:4px;",
+                      actionButton("btn_auto_pipeline_stop", tagList(icon("stop")),
+                                   title = "Detener el análisis automático",
+                                   class = "btn-default btn-lg", style = "width:100%;"))
+                  ),
+                  br(),
+                  uiOutput("auto_pipe_status_ui")
                 )
               )
+            ),
+            div(style = "font-size:12px;color:#666;margin-top:10px;",
+              icon("info-circle"),
+              " Este es el único inicio del análisis: sube los FASTQ, lanza las 9 etapas en orden para ",
+              tags$b("todas las muestras de la sesión"), " (la comparativa va por lotes y ANbio los combina) ",
+              "y descarga los resultados. Para repetir o lanzar una sola etapa usa el botón ",
+              icon("play"), " junto a su nombre en el panel izquierdo; el candado ", icon("lock"),
+              " indica que aún depende de otra etapa."
             )
           )
         ),
@@ -547,109 +567,35 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = tagList(icon("rocket"), " Análisis por lotes (BV-BRC)"),
-              status = "danger", solidHeader = TRUE, width = 8,
-            div(class = "alert alert-warning",
-                style = "margin-bottom:10px;padding:8px 12px;font-size:13px;",
-              icon("exclamation-triangle"),
-              " Lanza todas las etapas seleccionadas para ",
-              strong("todas las muestras"), " simultáneamente. ",
-              "Los jobs se encolan en BV-BRC y se monitorizan automáticamente."
-            ),
+          box(title = tagList(icon("archive"), " Backup de resultados"),
+              status = "success", solidHeader = TRUE, width = 12,
+              collapsible = TRUE, collapsed = TRUE,
             fluidRow(
-              column(6,
-                checkboxGroupInput("batch_tools",
-                  "Etapas a lanzar (requieren FASTQ):",
-                  choices = c(
-                    "Calidad — FastqUtils"                  = "FastqUtils",
-                    "Taxonómica — TaxonomicClassification"  = "TaxonomicClassification",
-                    "Ensamblado — Assembly2"                = "Assembly2",
-                    "Resistoma — MetagenomicReadMapping"    = "MetagenomicReadMapping"
-                  ),
-                  selected = c("FastqUtils", "TaxonomicClassification", "Assembly2")
-                )
-              ),
-              column(6,
-                checkboxInput("batch_cga",
-                  tagList(icon("layer-group"),
-                    " CGA — ComprehensiveGenomeAnalysis"),
-                  value = FALSE),
-                div(class = "alert alert-info",
-                    style = "font-size:11px;padding:7px 10px;margin-bottom:8px;",
-                  icon("info-circle"),
-                  " CGA combina Ensamblado + Anotación + Resistoma en un job integral."
-                ),
-                uiOutput("batch_status_ui")
-              )
-            ),
-            actionButton("btn_launch_all",
-              tagList(icon("rocket"), " Lanzar análisis completo"),
-              class = "btn-danger btn-lg",
-              style = "width:100%;font-size:15px;padding:11px;margin-top:4px;"),
-
-            hr(style = "margin:14px 0;"),
-            div(class = "alert alert-info",
-                style = "padding:8px 12px;font-size:13px;margin-bottom:8px;",
-              icon("robot"), " ",
-              strong("Pipeline automático (pasos 1→9): "),
-              "ejecuta todas las etapas en el orden óptimo según van surgiendo ",
-              "los resultados. El ensamblado alimenta la anotación; la anotación ",
-              "alimenta MLST y filogenia. No necesitas intervenir entre pasos."
-            ),
-            uiOutput("auto_pipe_status_ui"),
-            fluidRow(
-              column(8,
-                actionButton("btn_auto_pipeline",
-                  tagList(icon("robot"), " Ejecutar pipeline automático (1→9)"),
-                  class = "btn-primary btn-lg",
-                  style = "width:100%;font-size:15px;padding:11px;margin-top:4px;")
+              column(4,
+                tags$b("Exportar resultados actuales:"), br(), br(),
+                downloadButton("dl_results_backup",
+                  tagList(icon("file-download"), " Descargar backup JSON"),
+                  class = "btn-success btn-sm", style = "width:100%;")
               ),
               column(4,
-                actionButton("btn_auto_pipeline_stop",
-                  tagList(icon("stop"), " Detener"),
-                  class = "btn-outline-secondary btn-lg",
-                  style = "width:100%;font-size:15px;padding:11px;margin-top:4px;")
+                tags$b("Importar backup guardado:"), br(), br(),
+                fileInput("backup_file", NULL,
+                  accept   = ".json",
+                  placeholder = "Seleccionar .json...",
+                  buttonLabel = tagList(icon("folder-open"), " Cargar")
+                ),
+                uiOutput("backup_import_status")
+              ),
+              column(4,
+                tags$b("Recuperar resultados de BV-BRC:"), br(),
+                tags$small(style = "color:#888;",
+                  "Para jobs completados que no se importaron automáticamente."),
+                br(), br(),
+                actionButton("btn_recover_bvbrc_ids",
+                  tagList(icon("folder-open"), " Escanear workspace BV-BRC"),
+                  class = "btn-warning btn-sm", style = "width:100%;")
               )
             )
-          ),
-          box(title = tagList(icon("archive"), " Backup de resultados"),
-              status = "success", solidHeader = TRUE, width = 4,
-            div(style = "margin-bottom:10px;",
-              tags$b("Exportar resultados actuales:"), br(), br(),
-              downloadButton("dl_results_backup",
-                tagList(icon("file-download"), " Descargar backup JSON"),
-                class = "btn-success btn-sm", style = "width:100%;")
-            ),
-            hr(),
-            div(
-              tags$b("Importar backup guardado:"), br(), br(),
-              fileInput("backup_file", NULL,
-                accept   = ".json",
-                placeholder = "Seleccionar .json...",
-                buttonLabel = tagList(icon("folder-open"), " Cargar")
-              ),
-              uiOutput("backup_import_status")
-            ),
-            hr(),
-            div(
-              tags$b("Recuperar resultados de BV-BRC:"), br(),
-              tags$small(style = "color:#888;",
-                "Para jobs completados que no se importaron automáticamente."),
-              br(), br(),
-              actionButton("btn_recover_bvbrc_ids",
-                tagList(icon("folder-open"), " Escanear workspace BV-BRC"),
-                class = "btn-warning btn-sm", style = "width:100%;")
-            )
-          )
-        ),
-        fluidRow(
-          column(12, style = "text-align:center;padding:20px 0 10px;",
-            uiOutput("inicio_validacion"),
-            br(),
-            actionButton("btn_iniciar_analisis",
-              label = tagList(icon("play-circle"), " Iniciar Análisis Paso a Paso"),
-              class = "btn-success btn-lg",
-              style = "padding:12px 40px;font-size:16px;border-radius:6px;")
           )
         )
       ),

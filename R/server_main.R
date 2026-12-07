@@ -122,6 +122,95 @@ server <- function(input, output, session) {
   poll_timer    <- reactiveTimer(45000)   # sondeo de estado de jobs
   sidebar_timer <- reactiveTimer(15000)   # refresca elapsed-time en sidebar
 
+  # ─── Etapas: herramienta, estado y dependencias ────────────
+  # Herramienta que el análisis automático usa en cada etapa por muestra.
+  # Las etapas globales (una sola salida para toda la sesión) son la
+  # filogenia (que incluye el alineamiento) y la genómica comparativa.
+  ETAPA_TOOL <- list(
+    calidad    = c("bvbrc",  "FastqUtils"),
+    taxonomia  = c("galaxy", "kraken2"),
+    ensamblado = c("bvbrc",  "Assembly2"),
+    anotacion  = c("bvbrc",  "Annotation"),
+    resistoma  = c("bvbrc",  "MetagenomicReadMapping"),
+    mlst       = c("galaxy", "mlst"))
+  ETAPAS_GLOBALES <- c("alineamiento", "filogenia", "genomica")
+  ST_ACTIVO <- c("queued", "running", "RUNNING", "QUEUED", "Q", "R",
+                 "in_progress", "in-progress", "submitted")
+  ST_FIN    <- c("completed", "FINISHED", "ok", "done", "C")
+  ST_ERROR  <- c("error", "failed", "ERROR")
+
+  job_hecho <- function(jobs, plat, tool, m) {
+    if (plat == "bvbrc") return(!is.null(bvbrc_get_done_job(jobs, tool, m)))
+    any(vapply(jobs, function(j)
+      isTRUE(j$platform == "galaxy") && isTRUE(j$tool == tool) &&
+      isTRUE((j$muestra %||% "") == m) && isTRUE(j$status %in% ST_FIN), logical(1)))
+  }
+  job_en_curso <- function(jobs, tool, m)
+    any(vapply(jobs, function(j)
+      isTRUE(j$tool == tool) && isTRUE((j$muestra %||% "") == m) &&
+      isTRUE(j$status %in% ST_ACTIVO), logical(1)))
+  etapa_nombre <- function(step)
+    paste0(match(step, PASOS_IDS), ". ", PASOS_LABELS[match(step, PASOS_IDS)])
+
+  # Estado de una etapa para decidir si se puede lanzar desde el panel
+  # izquierdo. Una etapa que depende de otra queda bloqueada (con el motivo)
+  # hasta que la etapa previa tenga resultados.
+  etapa_estado <- function(step) {
+    jobs <- rv$jobs; ms <- rv$muestras; ap <- rv$auto_pipe
+    n <- length(ms)
+    hechas_de <- function(e) sum(vapply(ms, function(m)
+      job_hecho(jobs, ETAPA_TOOL[[e]][1], ETAPA_TOOL[[e]][2], m), logical(1)))
+    r <- list(n = n, hechas = 0L, completa = FALSE, puede = FALSE,
+              motivo = "", aviso = "",
+              corriendo = isTRUE(ap$active) &&
+                (is.null(ap$etapas) || step %in% ap$etapas ||
+                 (step == "alineamiento" && "filogenia" %in% ap$etapas)))
+    if (step %in% ETAPAS_GLOBALES) {
+      nw <- rv$newick
+      r$completa <- if (step == "genomica") !is.null(rv$pangenoma)
+                    else is.character(nw) && length(nw) == 1 &&
+                         isTRUE(grepl("^\\s*\\(.*;\\s*$", nw))
+      r$hechas <- if (r$completa) n else 0L
+    } else if (n > 0) {
+      r$hechas   <- hechas_de(step)
+      r$completa <- r$hechas == n
+    }
+    bloquea <- function(txt) { r$motivo <- txt; r }
+
+    if (n == 0) return(bloquea("carga primero los FASTQ (Inicio, paso 1)."))
+    if (isTRUE(ap$active) && is.null(ap$etapas))
+      return(bloquea("el análisis completo está en curso; esta etapa se lanza sola cuando le toca."))
+    if (r$corriendo) return(bloquea("esta etapa ya está en curso."))
+    if (r$completa)  return(bloquea("ya tiene resultados para todas las muestras; no hay nada pendiente."))
+    if (is.null(rv$bvbrc_token))
+      return(bloquea("faltan las credenciales de BV-BRC (Inicio, paso 2)."))
+    if (step %in% c("taxonomia", "mlst") && is.null(rv$galaxy_key))
+      return(bloquea("falta la API key de Galaxy (Inicio, paso 2)."))
+
+    if (step %in% c("anotacion", "mlst")) {
+      ens <- hechas_de("ensamblado")
+      if (ens == 0)
+        return(bloquea("depende de la etapa 3 (Ensamblado), que aún no tiene resultados."))
+      if (ens < n)
+        r$aviso <- paste0("Solo ", ens, " de ", n, " muestras tienen ensamblado; ",
+                          "las demás se procesan si su ensamblado está en curso, o se omiten.")
+    }
+    if (step %in% ETAPAS_GLOBALES) {
+      an <- hechas_de("anotacion")
+      en_curso <- any(vapply(ms, function(m)
+        job_en_curso(jobs, "Annotation", m) || job_en_curso(jobs, "Assembly2", m), logical(1)))
+      if (en_curso)
+        return(bloquea("depende de la etapa 4 (Anotación), que todavía está corriendo."))
+      if (an < 2)
+        return(bloquea("depende de la etapa 4 (Anotación): se necesitan al menos 2 genomas anotados."))
+      if (an < n)
+        r$aviso <- paste0("Solo ", an, " de ", n, " muestras están anotadas; ",
+                          "las que faltan quedan fuera de este análisis conjunto.")
+    }
+    r$puede <- TRUE
+    r
+  }
+
   # ─── Sidebar: menuItem dinámico con spinner por etapa ──────
   for (.si in seq_along(PASOS_IDS)) {
     local({
@@ -141,6 +230,23 @@ server <- function(input, output, session) {
                                       "in_progress","in-progress","submitted"))
         n_error  <- chk(jobs_step, c("error","failed","ERROR"))
         n_done   <- chk(jobs_step, c("completed","FINISHED","ok","done"))
+
+        # Control para lanzar la etapa completa (todas las muestras):
+        #   ▶ se puede lanzar · candado = depende de otra etapa / falta algo
+        e <- etapa_estado(step)
+        js <- paste0("event.stopPropagation();event.preventDefault();",
+                     "Shiny.setInputValue('lanzar_etapa','", step,
+                     "',{priority:'event'});return false;")
+        ctl <- if (e$puede)
+                 tags$span(class = "etapa-play", onclick = js,
+                           title = "Lanzar esta etapa para todas las muestras",
+                           tags$i(class = "fa fa-play"))
+               else if (!e$corriendo && !e$completa && n_active == 0)
+                 tags$span(class = "etapa-play etapa-bloq", onclick = js,
+                           title = paste0("No se puede lanzar: ", e$motivo),
+                           tags$i(class = "fa fa-lock"))
+               else NULL
+        txt <- tagList(txt, ctl)
 
         if (n_active > 0) {
           menuItem(txt, tabName = step,
@@ -224,6 +330,47 @@ server <- function(input, output, session) {
     for (i in seq_along(jobs)) {
       j <- jobs[[i]]
 
+      # ── Recuperaciones (una sola vez por job) ────────────────────────────────
+      # a) Job BV-BRC en "error": ese estado lo pone la app cuando la CONSULTA
+      #    falla (p. ej. un timeout de red), no BV-BRC (que usa "failed"). Se
+      #    vuelve a preguntar para no dar por perdido un job que sigue vivo.
+      if (isTRUE(j$platform == "bvbrc") && isTRUE(j$status == "error") &&
+          !isTRUE(j$reverificado)) {
+        tok_r <- isolate(rv$bvbrc_token)
+        if (!is.null(tok_r)) {
+          pr <- tryCatch(bvbrc_job_status(tok_r, j$job_id),
+                         error = function(e) list(success = FALSE))
+          if (isTRUE(pr$success) && !is.null(pr$status)) {
+            rv$jobs[[i]]$reverificado <- TRUE
+            if (!identical(pr$status, "error")) {
+              rv$jobs[[i]]$status <- pr$status
+              alog("INFO", paste0("[BVBRC] ", j$label, ": estado recuperado → ", pr$status),
+                   "El 'error' anterior fue un fallo de consulta, no del job.")
+              j <- rv$jobs[[i]]
+            }
+          }
+        }
+      }
+      # b) Filogenia terminada cuyo resultado importado no contiene árbol:
+      #    volver a descargarla (versiones previas no bajaban el .nwk).
+      if (isTRUE(j$platform == "bvbrc") && isTRUE(j$tool == "PhylogeneticTree") &&
+          j$status %in% c("FINISHED","ok","done","completed","sin_resultados") &&
+          ((!isTRUE(j$reimportado) &&
+            (isTRUE(j$status == "sin_resultados") ||
+             (!is.null(rv$job_results[[j$job_id]]) &&
+              !resultado_global_valido(rv$job_results[[j$job_id]])))) ||
+           # ... o con árbol pero sin el alineamiento de la etapa 6
+           (!isTRUE(j$reimportado_alin) && is.null(rv$ebi_result) &&
+            grepl("^filogenia_auto", j$output_file %||% "") &&
+            resultado_global_valido(rv$job_results[[j$job_id]])))) {
+        rv$job_results[[j$job_id]] <- NULL
+        rv$jobs[[i]]$reimportado_alin <- TRUE
+        rv$jobs[[i]]$reimportado <- TRUE
+        rv$jobs[[i]]$fetch_tries <- 0L
+        rv$jobs[[i]]$status      <- "completed"
+        j <- rv$jobs[[i]]
+      }
+
       # ── Reintento automático ─────────────────────────────────────────────────
       # Si el job está marcado como completado (FINISHED/completed) pero aún no
       # tiene resultados descargados, intentar la descarga en este ciclo.
@@ -295,6 +442,20 @@ server <- function(input, output, session) {
       }, error = function(e) list(status = j$status, error = conditionMessage(e)))
 
       new_st <- poll_res$status %||% j$status
+      # Una consulta que no pudo hacerse (timeout, HTTP 5xx) no dice nada del
+      # job: conservar el estado anterior y volver a preguntar en el próximo
+      # ciclo. Antes se marcaba "error" y el pipeline reenviaba el análisis.
+      if (isTRUE(j$platform == "bvbrc") && isFALSE(poll_res$success)) {
+        new_st <- j$status
+        fallos <- (rv$jobs[[i]]$poll_fallos %||% 0L) + 1L
+        rv$jobs[[i]]$poll_fallos <- fallos
+        if (fallos %in% c(1L, 20L))
+          alog("WARN", paste0("[BVBRC] No se pudo consultar el estado de: ", j$label),
+               paste0(poll_res$error %||% "", "\nSe reintenta en el siguiente ciclo; ",
+                      "el job sigue su curso en BV-BRC."))
+      } else if (isTRUE(j$platform == "bvbrc")) {
+        rv$jobs[[i]]$poll_fallos <- 0L
+      }
 
       # Normalizar estados de expiración devueltos por cada plataforma
       # EBI devuelve "NOT_FOUND" (>7 días) / NCBI devuelve "NOT_FOUND" (>36h)
@@ -717,6 +878,13 @@ server <- function(input, output, session) {
     rv$fastq_files  <- st$fastq_files  %||% rv$fastq_files
     rv$completados  <- st$completados  %||% rv$completados
     rv$auto_pipe    <- st$auto_pipe    %||% rv$auto_pipe
+    if (!is.null(st$pangenoma)) rv$pangenoma <- st$pangenoma
+    # Solo se restaura si es un árbol Newick real (una filogenia sin árbol
+    # dejaba aquí el texto de otro archivo).
+    if (is.character(st$newick) && grepl("^\\s*\\(.*;\\s*$", st$newick)) {
+      rv$newick <- st$newick
+      updateTextAreaInput(session, "fil_newick", value = st$newick)
+    }
 
     s <- state_summary(st)
     rv$pending_restore <- NULL
@@ -892,16 +1060,6 @@ server <- function(input, output, session) {
     ok <- !is.na(input$bs_cpf)&&!is.na(input$bs_q30)&&input$bs_cpf>=80&&input$bs_q30>=75
     if (ok) div(class="alert alert-success",style="margin:0;",icon("check-circle")," Corrida: APROBADA") else div(class="alert alert-danger",style="margin:0;",icon("times-circle")," Corrida: REVISAR")
   })
-
-  output$inicio_validacion <- renderUI({
-    if (length(rv$muestras)==0) div(class="alert alert-warning",style="display:inline-block;", icon("exclamation-triangle"), " Sube archivos FASTQ antes de continuar.")
-    else div(class="alert alert-success",style="display:inline-block;", icon("check-circle"), paste0(" ", length(rv$muestras)," muestra(s): ", paste(rv$muestras,collapse=", ")))
-  })
-
-  observeEvent(input$btn_iniciar_analisis, {
-    if (length(rv$muestras)==0) showNotification("Sube archivos FASTQ primero.", type="warning", duration=4)
-    else updateTabItems(session, "sidebar", selected="calidad")
-  }, ignoreInit=TRUE)
 
   # ─── Helpers de ejecución ──────────────────────────────────
   get_sample_files <- function(muestra) {
@@ -1393,323 +1551,6 @@ server <- function(input, output, session) {
     })
   }
 
-  # ─── "Todas las muestras" por paso ────────────────────────
-  for (.step in PASOS_IDS) {
-    local({
-      step <- .step
-      observeEvent(input[[paste0("exec_btn_all_",step)]], {
-        tool_spec <- input[[paste0("exec_tool_",step)]]
-        muestras  <- isolate(rv$muestras)
-        if (!length(muestras)) {
-          showNotification("No hay muestras cargadas.", type="warning", duration=4); return()
-        }
-        run_exec_all(step, tool_spec, muestras)
-      }, ignoreInit=TRUE)
-    })
-  }
-
-  # ─── Helper: ejecutar un tool para TODAS las muestras ─────
-  run_exec_all <- function(step_id, tool_spec, muestras_list) {
-    if (is.null(tool_spec) || !length(muestras_list)) return()
-    parts    <- strsplit(tool_spec, ":")[[1]]
-    platform <- parts[1]; tool_id <- parts[2]
-    n_total  <- length(muestras_list)
-    n_ok     <- 0L; n_err <- 0L
-
-    alog("INFO", paste0("[TODAS] Iniciando: ", tool_id,
-                        " para ", n_total, " muestra(s)"),
-         paste(muestras_list, collapse = ", "))
-
-    # ── BV-BRC ───────────────────────────────────────────────
-    if (platform == "bvbrc") {
-      tok  <- rv$bvbrc_token; user <- rv$bvbrc_user
-      if (is.null(tok)) { showModal(creds_modal()); return() }
-      organism <- input$proy_organismo %||% "Unknown"
-
-      # Sincronizar registro con el workspace (evita re-analizar lo ya hecho)
-      tryCatch(bvbrc_sync_registry(tok, user), error = function(e) NULL)
-
-      # Crear carpeta de salida una sola vez antes del loop
-      tryCatch(bvbrc_mkdir(tok, ws_out(user)), error = function(e) NULL)
-
-      withProgress(
-        message = paste0(tool_id, " — todas las muestras"),
-        value   = 0, {
-
-        for (i in seq_along(muestras_list)) {
-          muestra <- muestras_list[i]
-          incProgress(0, detail = paste0(i,"/",n_total," — subiendo: ", muestra))
-
-          # ── Skip si ya existe un job completado ──────────────
-          if (!is.null(bvbrc_get_done_job(rv$jobs, tool_id, muestra))) {
-            alog("INFO", paste0("[TODAS] Skip (ya completado): ", tool_id, " — ", muestra))
-            n_ok <- n_ok + 1L
-            incProgress(1/n_total, detail = paste0("Ya completado: ", muestra))
-            next
-          }
-
-          # Upload R1 + R2 una vez por muestra
-          sfiles <- get_sample_files(muestra)
-          r1 <- sfiles$r1; r2 <- sfiles$r2
-          ws_r1 <- paste0(ws_home(user), "/.fastq_uploads/", muestra, "_R1.fastq.gz")
-          ws_r2 <- NULL  # NULL = single-end por defecto
-
-          if (!is.null(r1) && file.exists(r1)) {
-            up1 <- tryCatch(bvbrc_upload_file(tok, user, r1),
-                            error = function(e) list(success=FALSE, error=e$message))
-            if (isTRUE(up1$success)) {
-              ws_r1 <- up1$ws_path
-              alog("OK", paste0("[TODAS] R1 subido: ", muestra), up1$log_det)
-            } else {
-              alog("WARN", paste0("[TODAS] R1 upload fallido: ", muestra),
-                   up1$error %||% "sin detalle")
-            }
-          }
-          if (!is.null(r2) && file.exists(r2) && !identical(r2, r1)) {
-            up2 <- tryCatch(bvbrc_upload_file(tok, user, r2),
-                            error = function(e) list(success=FALSE, error=e$message))
-            if (isTRUE(up2$success)) {
-              ws_r2 <- up2$ws_path
-              alog("OK", paste0("[TODAS] R2 subido: ", muestra), up2$log_det)
-            } else {
-              alog("WARN", paste0("[TODAS] R2 upload fallido — modo single-end: ", muestra),
-                   up2$error %||% "sin detalle")
-            }
-          } else if (!is.null(r2)) {
-            alog("DEBUG", paste0("[TODAS] R2 no disponible — modo single-end: ", muestra))
-          }
-
-          incProgress(0.5/n_total,
-            detail = paste0(i,"/",n_total," — enviando job: ", muestra))
-
-          params <- tryCatch(switch(tool_id,
-            FastqUtils                  = bvbrc_params_fastqutil(user,ws_r1,ws_r2,muestra),
-            TaxonomicClassification     = bvbrc_params_taxonomy(user,ws_r1,ws_r2,muestra),
-            GenomeDistance              = bvbrc_params_taxonomy(user,ws_r1,ws_r2,muestra),
-            Assembly2                   = bvbrc_params_assembly(user,ws_r1,ws_r2,muestra),
-            MetagenomicReadMapping      = bvbrc_params_metareads(user,ws_r1,ws_r2,muestra),
-            ComprehensiveGenomeAnalysis = bvbrc_params_cga(user,ws_r1,ws_r2,organism,muestra),
-            Annotation                  = bvbrc_params_annotation(user,ws_r1,organism,muestra),
-            list()
-          ), error = function(e) list())
-
-          res <- tryCatch(
-            bvbrc_submit_job(tok, tool_id, params, ws_home(user)),
-            error = function(e) list(success=FALSE, error=e$message))
-
-          if (isTRUE(res$success)) {
-            add_job(res$task_id, "bvbrc", tool_id, step_id,
-                    paste0(tool_id, " — ", muestra),
-                    output_path = params$output_path,
-                    output_file = params$output_file,
-                    muestra     = muestra)
-            n_ok <- n_ok + 1L
-            alog("OK", paste0("[TODAS] Job enviado: ", tool_id, " — ", muestra),
-                 paste0("task_id: ", res$task_id))
-          } else {
-            n_err <- n_err + 1L
-            alog("ERROR", paste0("[TODAS] Submit fallido: ", tool_id, " — ", muestra),
-                 res$error %||% "sin detalle")
-          }
-          incProgress(0.5/n_total)
-        }
-      })   # fin withProgress
-
-    # ── Galaxy — requiere datasets en estado "ok" por muestra ─
-    } else if (platform == "galaxy") {
-      key  <- rv$galaxy_key; hist <- rv$galaxy_hist
-      if (is.null(key)) { showModal(creds_modal()); return() }
-
-      withProgress(
-        message = paste0("Galaxy: ", toupper(tool_id), " — todas las muestras"),
-        value   = 0, {
-
-        for (i in seq_along(muestras_list)) {
-          muestra <- muestras_list[i]
-          incProgress(0, detail = paste0(i,"/",n_total," — subiendo: ", muestra))
-
-          sfiles <- get_sample_files(muestra)
-          r1 <- sfiles$r1; r2 <- sfiles$r2
-          if (is.null(r1) || !file.exists(r1)) {
-            alog("WARN", paste0("[TODAS] Galaxy: sin archivo para ", muestra))
-            n_err <- n_err + 1L; incProgress(1/n_total); next
-          }
-
-          up1 <- tryCatch(galaxy_upload_file(key, hist, r1, "fastqsanger.gz"),
-                          error = function(e) list(success=FALSE, error=e$message))
-          if (!isTRUE(up1$success)) {
-            alog("ERROR", paste0("[TODAS] Galaxy upload R1 fallido: ", muestra), up1$error)
-            n_err <- n_err + 1L; incProgress(1/n_total); next
-          }
-
-          up2 <- up1
-          if (!is.null(r2) && file.exists(r2) && !identical(r2, r1)) {
-            up2 <- tryCatch(galaxy_upload_file(key, hist, r2, "fastqsanger.gz"),
-                            error = function(e) list(success=FALSE, error=e$message))
-            if (!isTRUE(up2$success)) up2 <- up1
-          }
-
-          incProgress(0.4/n_total,
-            detail = paste0(i,"/",n_total," — esperando dataset: ", muestra))
-
-          w1 <- galaxy_wait_dataset(key, up1$dataset_id, hist, max_wait=300)
-          if (!w1$success) {
-            alog("ERROR", paste0("[TODAS] Galaxy dataset no listo: ", muestra), w1$error)
-            n_err <- n_err + 1L; incProgress(0.6/n_total); next
-          }
-          if (up2$dataset_id != up1$dataset_id) {
-            w2 <- galaxy_wait_dataset(key, up2$dataset_id, hist, max_wait=300)
-            if (!w2$success) up2 <- up1
-          }
-
-          incProgress(0.3/n_total,
-            detail = paste0(i,"/",n_total," — lanzando: ", muestra))
-
-          inputs <- switch(tool_id,
-            spades    = galaxy_inputs_spades(up1$dataset_id, up2$dataset_id),
-            unicycler = galaxy_inputs_unicycler(up1$dataset_id, up2$dataset_id),
-            mlst      = galaxy_inputs_mlst(up1$dataset_id),
-            iqtree    = galaxy_inputs_iqtree(up1$dataset_id),
-            kraken2   = galaxy_inputs_kraken2(up1$dataset_id),
-            list())
-          gid <- switch(tool_id,
-            spades    = GALAXY_TOOL_SPADES,
-            unicycler = GALAXY_TOOL_UNICYCLER,
-            mlst      = GALAXY_TOOL_MLST,
-            iqtree    = GALAXY_TOOL_IQTREE,
-            kraken2   = GALAXY_TOOL_KRAKEN2,
-            tool_id)
-
-          res <- tryCatch(galaxy_run_tool(key, hist, gid, inputs),
-                          error = function(e) list(success=FALSE, error=e$message))
-
-          if (isTRUE(res$success) && length(res$job_ids) > 0) {
-            add_job(res$job_ids[1], "galaxy", tool_id, step_id,
-                    paste0(toupper(tool_id), " (Galaxy) — ", muestra),
-                    output_ids = res$output_ids, muestra = muestra)
-            n_ok <- n_ok + 1L
-            alog("OK", paste0("[TODAS] Galaxy job enviado: ", tool_id, " — ", muestra),
-                 paste0("job_id: ", res$job_ids[1]))
-          } else {
-            n_err <- n_err + 1L
-            alog("ERROR", paste0("[TODAS] Galaxy run fallido: ", tool_id, " — ", muestra),
-                 res$error %||% "sin detalle")
-          }
-          incProgress(0.3/n_total)
-        }
-      })   # fin withProgress
-
-    # ── EBI JDispatcher ──────────────────────────────────────
-    } else if (platform == "ebi") {
-      withProgress(
-        message = paste0("EBI: ", toupper(tool_id), " — todas las muestras"),
-        value   = 0, {
-
-        for (i in seq_along(muestras_list)) {
-          muestra <- muestras_list[i]
-          incProgress(1/n_total, detail = paste0(i,"/",n_total,": ", muestra))
-          sfiles <- get_sample_files(muestra)
-          ffile  <- sfiles$r1
-          if (is.null(ffile) || !file.exists(ffile)) { n_err <- n_err+1L; next }
-          raw   <- readLines(ffile, n=100, warn=FALSE)
-          fasta <- if (any(grepl("^>",raw)))
-            paste(head(raw,20), collapse="\n")
-          else
-            paste0(">", muestra, "\n", paste(head(raw,5), collapse=""))
-          res <- switch(tool_id,
-            muscle  = ebi_muscle(fasta),
-            clustalo= ebi_clustalo(fasta),
-            mafft   = ebi_mafft(fasta),
-            list(success=FALSE, error="Herramienta EBI desconocida"))
-          if (isTRUE(res$success)) {
-            add_job(res$job_id, "ebi", tool_id, step_id,
-                    paste0(toupper(tool_id), " — ", muestra))
-            n_ok <- n_ok + 1L
-            alog("OK", paste0("[TODAS] EBI job enviado: ", toupper(tool_id), " — ", muestra),
-                 paste0("job_id: ", res$job_id))
-          } else {
-            n_err <- n_err + 1L
-            alog("ERROR", paste0("[TODAS] EBI fallido: ", tool_id, " — ", muestra),
-                 res$error %||% "sin detalle")
-          }
-        }
-      })
-
-    # ── NCBI BLAST ───────────────────────────────────────────
-    } else if (platform == "ncbi") {
-      withProgress(
-        message = paste0("NCBI BLAST — todas las muestras"),
-        value   = 0, {
-
-        for (i in seq_along(muestras_list)) {
-          muestra <- muestras_list[i]
-          incProgress(1/n_total, detail = paste0(i,"/",n_total,": ", muestra))
-          sfiles <- get_sample_files(muestra)
-          ffile  <- sfiles$r1
-          if (is.null(ffile) || !file.exists(ffile)) { n_err <- n_err+1L; next }
-          raw   <- readLines(ffile, n=50, warn=FALSE)
-          fasta <- paste(head(raw,10), collapse="\n")
-          res   <- ncbi_blast_submit(fasta, program=tool_id)
-          if (isTRUE(res$success)) {
-            add_job(res$rid, "ncbi", tool_id, step_id,
-                    paste0("BLAST — ", muestra))
-            n_ok <- n_ok + 1L
-            alog("OK", paste0("[TODAS] NCBI BLAST enviado: ", muestra),
-                 paste0("RID: ", res$rid))
-          } else {
-            n_err <- n_err + 1L
-            alog("ERROR", paste0("[TODAS] NCBI BLAST fallido: ", muestra),
-                 res$error %||% "sin detalle")
-          }
-        }
-      })
-
-    # ── CGE / ResFinder ──────────────────────────────────────
-    } else if (platform == "cge") {
-      withProgress(
-        message = "ResFinder (CGE) — todas las muestras",
-        value   = 0, {
-
-        for (i in seq_along(muestras_list)) {
-          muestra <- muestras_list[i]
-          incProgress(1/n_total, detail = paste0(i,"/",n_total,": ", muestra))
-          sfiles <- get_sample_files(muestra)
-          ffile  <- sfiles$r1
-          if (is.null(ffile) || !file.exists(ffile)) { n_err <- n_err+1L; next }
-          res <- resfinder_submit(fasta_file=ffile, species="other")
-          if (isTRUE(res$success) && !is.null(res$job_id)) {
-            add_job(res$job_id, "cge", "resfinder", step_id,
-                    paste0("ResFinder — ", muestra))
-            n_ok <- n_ok + 1L
-            alog("OK", paste0("[TODAS] ResFinder enviado: ", muestra),
-                 paste0("job_id: ", res$job_id))
-          } else if (isTRUE(res$success) && !is.null(res$result_direct)) {
-            parsed <- tryCatch(
-              jsonlite::fromJSON(res$result_direct, simplifyVector=FALSE),
-              error=function(e) NULL)
-            if (!is.null(parsed)) rv$resfinder_df <- resfinder_to_table(parsed)
-            n_ok <- n_ok + 1L
-          } else {
-            n_err <- n_err + 1L
-            alog("ERROR", paste0("[TODAS] ResFinder fallido: ", muestra),
-                 res$error %||% "sin detalle")
-          }
-        }
-      })
-    }
-
-    # ── Notificación final ────────────────────────────────────
-    msg_all <- paste0(n_ok, "/", n_total, " jobs enviados")
-    if (n_err > 0) msg_all <- paste0(msg_all, " (", n_err, " error(es) — ver Log)")
-    alog(if(n_err==0)"OK" else "WARN",
-         paste0("[TODAS] ", tool_id, " completado"),
-         paste0("OK: ", n_ok, " | ERR: ", n_err, " | Total: ", n_total))
-    showNotification(
-      tagList(icon("layer-group"), " ", msg_all),
-      type     = if (n_err == 0) "message" else "warning",
-      duration = 10)
-  }
-
   # ─── Renderizar panel de ejecución por paso ───────────────
   for (.step in PASOS_IDS) {
     local({
@@ -1723,7 +1564,7 @@ server <- function(input, output, session) {
           hr(),
           div(style="background:#fffbea;border:1px solid #e8c84a;border-radius:6px;padding:12px 14px;",
             div(style="font-weight:bold;font-size:13px;color:#856404;margin-bottom:8px;",
-                icon("bolt"), " Ejecución directa via API"),
+                icon("bolt"), " Envío manual de una muestra (avanzado)"),
             if (length(muestras_disp)==0)
               div(class="alert alert-warning",style="padding:6px 10px;font-size:12px;margin:0;",
                   icon("exclamation-triangle"), " Sube archivos FASTQ en Inicio primero.")
@@ -1735,12 +1576,10 @@ server <- function(input, output, session) {
                   column(3, br(), actionButton(paste0("exec_btn_",step), tagList(icon("play")," Enviar"),
                                                class="btn-warning btn-sm", style="width:100%;margin-top:5px;"))
                 ),
-                actionButton(paste0("exec_btn_all_",step),
-                  tagList(icon("layer-group"),
-                          " Enviar para todas las muestras (",
-                          length(muestras_disp), ")"),
-                  class = "btn-info btn-sm",
-                  style = "width:100%;margin-top:5px;")
+                tags$small(style="color:#856404;",
+                  icon("info-circle"),
+                  " Envío manual de UNA muestra (repetir o probar otra herramienta). ",
+                  "Para todas las muestras usa el botón de la etapa en el panel izquierdo.")
               ),
             if (length(jobs_step)>0)
               div(style="margin-top:8px;",
@@ -1786,8 +1625,14 @@ server <- function(input, output, session) {
   # ─── Resultados EBI en alineamiento ───────────────────────
   output$ebi_result_display <- renderUI({
     res <- rv$ebi_result; if (is.null(res)) return(NULL)
+    n_seq <- length(gregexpr("(?m)^>", res, perl = TRUE)[[1]])
+    rec1  <- strsplit(sub("^>[^\n]*\n", "", res), "\n>", fixed = TRUE)[[1]][1]
+    largo <- nchar(gsub("\\s", "", rec1))
     div(class="alert alert-success",style="margin-top:10px;",
-      icon("check-circle"), strong(" Alineamiento completado (EBI)"), br(),
+      icon("check-circle"), strong(" Alineamiento múltiple completado"), br(),
+      tags$small(paste0(n_seq, " secuencias alineadas · ", format(largo, big.mark = ","),
+                        " posiciones. Si viene del análisis automático, es el alineamiento de ",
+                        "genes core (proteínas) que BV-BRC usó para la filogenia.")), br(),
       tags$pre(style="font-size:11px;max-height:200px;overflow-y:auto;background:#f8f9fa;border-radius:4px;padding:8px;", substr(res,1,1000)),
       downloadButton("dl_ebi_aln", "Descargar alineamiento (.fasta)", class="btn-success btn-sm")
     )
@@ -2122,18 +1967,6 @@ server <- function(input, output, session) {
       est(ok_g, "Galaxy"))
   })
 
-  output$wiz_estado <- renderUI({
-    ap <- rv$auto_pipe
-    if (isTRUE(ap$active))
-      return(div(class = "alert alert-info", style = "padding:6px 10px;font-size:12px;margin:0;",
-                 icon("spinner", class = "fa-spin"), " Análisis en curso..."))
-    n_ok <- sum(rv$completados, na.rm = TRUE)
-    if (n_ok > 0)
-      return(div(class = "alert alert-success", style = "padding:6px 10px;font-size:12px;margin:0;",
-                 icon("check"), paste0(" ", n_ok, "/", length(PASOS_IDS), " etapas completadas")))
-    div(style = "font-size:12px;color:#888;", "Listo para iniciar.")
-  })
-
   # Lanzar el pipeline completo desde el asistente
   observeEvent(input$wiz_iniciar, {
     if (length(rv$muestras) == 0) {
@@ -2156,6 +1989,53 @@ server <- function(input, output, session) {
                 "\nOrganismo: ", input$wiz_organismo %||% ""))
     # Dispara el mismo flujo que el botón del pipeline automático
     pipe_arrancar(input$wiz_organismo %||% "Acinetobacter baumannii")
+  }, ignoreInit = TRUE)
+
+  # ── Lanzar UNA etapa (todas las muestras) desde el panel izquierdo ──
+  etapa_por_lanzar <- NULL
+  observeEvent(input$lanzar_etapa, {
+    step <- input$lanzar_etapa
+    if (!isTRUE(step %in% PASOS_IDS)) return()
+    e <- etapa_estado(step)
+    if (!e$puede) {
+      showNotification(paste0(etapa_nombre(step), " no se puede lanzar: ", e$motivo),
+                       type = "warning", duration = 8)
+      return()
+    }
+    etapa_por_lanzar <<- step
+    es_global <- step %in% ETAPAS_GLOBALES
+    showModal(modalDialog(
+      title = tagList(icon("play"), paste0(" Lanzar etapa ", etapa_nombre(step))),
+      if (es_global)
+        tags$p("Se enviará un análisis conjunto con todas las cepas anotadas de la sesión",
+               if (step == "genomica") " (por lotes de 10 genomas que ANbio combina)." else ".",
+               if (step == "alineamiento")
+                 " El alineamiento se calcula dentro de la filogenia (etapa 8).")
+      else
+        tags$p(tags$b(e$n - e$hechas), " de ", e$n, " muestra(s) pendientes. Las ",
+               e$hechas, " que ya tienen resultado no se repiten."),
+      if (nzchar(e$aviso))
+        div(class = "alert alert-warning", style = "padding:6px 10px;font-size:12px;",
+            icon("exclamation-triangle"), " ", e$aviso),
+      tags$small(style = "color:#888;",
+        "Los resultados se descargan solos al terminar. Puedes lanzar otra etapa mientras tanto."),
+      footer = tagList(
+        actionButton("lanzar_etapa_ok", tagList(icon("play"), " Lanzar etapa"),
+                     class = "btn-warning"),
+        modalButton("Cancelar")),
+      easyClose = TRUE))
+  }, ignoreInit = TRUE)
+
+  observeEvent(input$lanzar_etapa_ok, {
+    removeModal()
+    step <- etapa_por_lanzar; etapa_por_lanzar <<- NULL
+    if (is.null(step) || !etapa_estado(step)$puede) return()
+    ap <- rv$auto_pipe
+    # Si ya hay otra etapa suelta corriendo, se suman (no se reemplaza)
+    et <- if (isTRUE(ap$active) && !is.null(ap$etapas)) union(ap$etapas, step) else step
+    alog("INFO", paste0("[ETAPA] Lanzando etapa ", etapa_nombre(step)),
+         paste0("Muestras: ", paste(rv$muestras, collapse = ", ")))
+    pipe_arrancar(input$wiz_organismo %||% "Acinetobacter baumannii", etapas = et)
   }, ignoreInit = TRUE)
 
   # ============================================================
@@ -2636,6 +2516,12 @@ server <- function(input, output, session) {
                                   "genome_stat","summary"),
       MetagenomicReadMapping  = c("kma\\.res$","CARD","amr","resistance",".tsv",".txt"),
       SeqComparison           = c("genome_comparison\\.txt$"),
+      # El árbol es "<salida>_tree.nwk": sin este patrón nunca se descargaba
+      # y la filogenia quedaba "completada" pero sin árbol en la app.
+      # ... y "<salida>_proteins.afa" es el alineamiento múltiple de los
+      # genes core con el que se construyó (etapa 6, Alineamiento).
+      PhylogeneticTree        = c("_tree\\.nwk$", "\\.nwk$", "_proteins\\.afa$"),
+      CodonTree               = c("_tree\\.nwk$", "\\.nwk$"),
       c(".txt",".tsv",".json")
     )
     want     <- function(nm) any(vapply(patterns, function(p)
@@ -2721,7 +2607,11 @@ server <- function(input, output, session) {
       CoreGenomeMLST = list(type="mlst_galaxy",
         data = parse_mlst_tsv(pick_content(c("mlst","allele","ST",".tsv",".txt")))),
       PhylogeneticTree = list(type="newick",
-        data = parse_newick(pick_content(c(".nwk",".tree","newick","phylo")))),
+        data = parse_newick(pick_content(c("_tree\\.nwk$","\\.nwk$",".tree","newick","phylo"))),
+        alin = {
+          ia <- grep("_proteins\\.afa$", names(contents))
+          if (length(ia)) contents[[ia[1]]] else NULL
+        }),
       SeqComparison = list(type="genomica",
         data = parse_genome_comparison(pick_content(c("genome_comparison\\.txt$")))),
       list(type="raw", data=NULL)
@@ -2908,15 +2798,59 @@ server <- function(input, output, session) {
 
     } else if (parsed$type == "newick" && !is.null(parsed$data) &&
                nchar(trimws(parsed$data)) > 0) {
-      updateTextAreaInput(session, "fil_newick", value = parsed$data)
-      rv$newick <- parsed$data
+      # BV-BRC rotula las hojas con el genome_id (p. ej. 2.123928): mostrar
+      # el nombre de la muestra correspondiente.
+      nwk  <- parsed$data
+      gids <- isolate(rv$auto_pipe)$genome_ids
+      for (m in names(gids)) {
+        g <- as.character(gids[[m]] %||% "")[1]
+        if (!is.na(g) && nzchar(g))
+          nwk <- gsub(paste0("(?<=[(,])", gsub(".", "\\.", g, fixed = TRUE), "(?=:)"),
+                      m, nwk, perl = TRUE)
+      }
+      updateTextAreaInput(session, "fil_newick", value = nwk)
+      rv$newick <- nwk
+
+      # Etapa 6: el alineamiento múltiple de genes core que usó la filogenia
+      aln <- parsed$alin
+      if (is.character(aln) && length(aln) == 1 && grepl("^>", aln)) {
+        for (m in names(gids)) {
+          g <- as.character(gids[[m]] %||% "")[1]
+          if (!is.na(g) && nzchar(g))
+            aln <- gsub(paste0("(?m)^>", gsub(".", "\\.", g, fixed = TRUE), "(?=\\s|$)"),
+                        paste0(">", m), aln, perl = TRUE)
+        }
+        rv$ebi_result <- aln
+        rv$completados["alineamiento"] <- TRUE
+        updateCheckboxInput(session, "chk_alineamiento", value = TRUE)
+        alog("OK", "[PIPE] Alineamiento de genes core importado (etapa 6)",
+             paste0(length(gregexpr("(?m)^>", aln, perl = TRUE)[[1]]),
+                    " secuencias — calculado por BV-BRC dentro de la filogenia."))
+      }
 
     } else if (parsed$type == "genomica" && !is.null(parsed$data)) {
-      d <- parsed$data
-      updateNumericInput(session, "gc_core", value = d$core       %||% NA)
-      updateNumericInput(session, "gc_acc",  value = d$accesorios %||% NA)
-      updateNumericInput(session, "gc_uniq", value = d$unicos     %||% NA)
-      rv$pangenoma <- d
+      d    <- parsed$data
+      of   <- job$output_file %||% ""
+      prev <- rv$pangenoma
+      if (grepl("^comparativa_auto_", of) && !is.null(d$keys)) {
+        # Lote del pipeline: se acumula y se recalcula el pangenoma con
+        # todos los lotes recibidos hasta ahora.
+        lotes <- prev$lotes %||% list()
+        # Un reintento ("_r2") sustituye a su lote, no se suma a él
+        lotes[[sub("_r[0-9]+$", "", of)]] <- d[c("keys", "pres", "n_comp")]
+        d <- combinar_comparativas(lotes)
+        if (!is.null(d)) d$lotes <- lotes
+      } else if (length(prev$lotes %||% list()) > 0) {
+        d <- NULL   # un resultado suelto no debe pisar el combinado de la sesión
+      } else {
+        d$keys <- NULL; d$pres <- NULL
+      }
+      if (!is.null(d)) {
+        updateNumericInput(session, "gc_core", value = d$core       %||% NA)
+        updateNumericInput(session, "gc_acc",  value = d$accesorios %||% NA)
+        updateNumericInput(session, "gc_uniq", value = d$unicos     %||% NA)
+        rv$pangenoma <- d
+      }
     }
 
     # Marcar el paso correspondiente como completado en la barra de progreso
@@ -3249,252 +3183,6 @@ server <- function(input, output, session) {
   )
 
   # ============================================================
-  # ANÁLISIS POR LOTES
-  # ============================================================
-
-  # Mapa herramienta -> step_id
-  BATCH_STEP_MAP <- c(
-    FastqUtils                  = "calidad",
-    TaxonomicClassification     = "taxonomia",
-    Assembly2                   = "ensamblado",
-    MetagenomicReadMapping      = "resistoma",
-    ComprehensiveGenomeAnalysis = "anotacion"
-  )
-
-  # ── Indicador reactivo de volumen ────────────────────────
-  output$batch_status_ui <- renderUI({
-    n_m <- length(rv$muestras)
-    tools_sel <- input$batch_tools %||% character(0)
-    use_cga   <- isTRUE(input$batch_cga)
-    if (use_cga) {
-      tools_sel <- c(tools_sel[!tools_sel %in% c("Assembly2","MetagenomicReadMapping")],
-                     "ComprehensiveGenomeAnalysis")
-    }
-    n_t <- length(tools_sel)
-    if (n_m == 0)
-      div(class="alert alert-warning",
-          style="padding:6px 10px;font-size:12px;margin-top:4px;",
-        icon("exclamation-triangle"), " Sin muestras cargadas.")
-    else if (n_t == 0)
-      div(class="alert alert-warning",
-          style="padding:6px 10px;font-size:12px;margin-top:4px;",
-        icon("exclamation-triangle"), " Selecciona al menos una etapa.")
-    else
-      div(class="alert alert-info",
-          style="padding:6px 10px;font-size:12px;margin-top:4px;",
-        icon("info-circle"),
-        paste0(" ", n_jobs <- n_m * n_t, " job(s) a enviar (",
-               n_m, " muestra(s) × ", n_t, " etapa(s))"))
-  })
-
-  # ── Modal de confirmación ─────────────────────────────
-  observeEvent(input$btn_launch_all, {
-    if (length(rv$muestras) == 0) {
-      showNotification("Carga archivos FASTQ primero.", type="warning", duration=4)
-      return()
-    }
-    if (is.null(rv$bvbrc_token)) {
-      showModal(creds_modal())
-      showNotification("Inicia sesión BV-BRC primero.", type="warning", duration=5)
-      return()
-    }
-
-    tools_sel <- input$batch_tools %||% character(0)
-    use_cga   <- isTRUE(input$batch_cga)
-    muestras  <- rv$muestras
-
-    if (use_cga) {
-      tools_sel <- c(tools_sel[!tools_sel %in% c("Assembly2","MetagenomicReadMapping")],
-                     "ComprehensiveGenomeAnalysis")
-    }
-    if (!length(tools_sel)) {
-      showNotification("Selecciona al menos una etapa.", type="warning"); return()
-    }
-
-    n_jobs    <- length(muestras) * length(tools_sel)
-    mins_est  <- ceiling(length(muestras) * 1.5)   # ~90 seg por muestra para upload
-
-    showModal(modalDialog(
-      title     = tagList(icon("rocket"), " Confirmar lanzamiento por lotes"),
-      size      = "m",
-      easyClose = FALSE,
-
-      div(class="alert alert-warning", style="padding:8px 12px;margin-bottom:10px;",
-        icon("exclamation-triangle"),
-        strong(" Resumen del lanzamiento por lotes:")
-      ),
-      tags$ul(style="margin:4px 0 10px;font-size:13px;",
-        tags$li(paste0(strong(length(muestras)), " muestra(s): ",
-                       paste(muestras, collapse=", "))),
-        tags$li(paste0(strong(length(tools_sel)), " etapa(s): ",
-                       paste(tools_sel, collapse=", "))),
-        tags$li(strong(paste0("Total jobs a enviar: ", n_jobs)))
-      ),
-      div(class="alert alert-info", style="padding:8px 12px;font-size:12px;",
-        icon("info-circle"),
-        " Los archivos FASTQ se subirán a BV-BRC ",
-        strong("una sola vez por muestra"),
-        " y luego se enviarán todos los jobs. ",
-        "Los resultados se importarán automáticamente al completarse."
-      ),
-      div(class="alert alert-warning", style="padding:8px 12px;font-size:12px;",
-        icon("clock"),
-        paste0(" Tiempo estimado de upload: ~", mins_est, " min. "),
-        "Puedes navegar en la app mientras se envían los jobs."
-      ),
-
-      footer = tagList(
-        actionButton("btn_launch_confirm",
-          tagList(icon("rocket"), " Confirmar — Lanzar ahora"),
-          class = "btn-danger btn-lg"),
-        modalButton("Cancelar")
-      )
-    ))
-  }, ignoreInit = TRUE)
-
-  # ── Ejecución batch ────────────────────────────────────
-  observeEvent(input$btn_launch_confirm, {
-    removeModal()
-
-    tools_sel <- isolate(input$batch_tools) %||% character(0)
-    use_cga   <- isolate(isTRUE(input$batch_cga))
-    muestras  <- isolate(rv$muestras)
-    organism  <- isolate(input$proy_organismo) %||% "Unknown"
-    tok       <- isolate(rv$bvbrc_token)
-    user      <- isolate(rv$bvbrc_user)
-
-    if (use_cga) {
-      tools_sel <- c(tools_sel[!tools_sel %in% c("Assembly2","MetagenomicReadMapping")],
-                     "ComprehensiveGenomeAnalysis")
-    }
-
-    if (!length(tools_sel) || !length(muestras) || is.null(tok) || is.null(user)) {
-      showNotification("Faltan muestras, etapas o sesión BV-BRC.", type="error"); return()
-    }
-
-    n_total <- length(muestras) * length(tools_sel)
-    n_ok    <- 0L; n_err <- 0L
-
-    alog("INFO", "[BATCH] Iniciando lanzamiento por lotes",
-         paste0("Muestras: ", paste(muestras, collapse=", "),
-                "\nEtapas: ",  paste(tools_sel, collapse=", "),
-                "\nTotal jobs planificados: ", n_total))
-
-    # Crear carpeta de salida una sola vez antes del loop
-    tryCatch(bvbrc_mkdir(tok, ws_out(user)), error = function(e) NULL)
-    # Sincronizar registro con el workspace (evita re-analizar lo ya hecho)
-    tryCatch(bvbrc_sync_registry(tok, user), error = function(e) NULL)
-
-    withProgress(message = "Lanzando análisis por lotes...", value = 0, {
-
-      for (i in seq_along(muestras)) {
-        muestra <- muestras[i]
-
-        incProgress(0,
-          detail = paste0("Muestra ", i, "/", length(muestras),
-                          " — subiendo archivos: ", muestra))
-
-        # ── Upload FASTQ una vez por muestra ─────────────
-        sfiles <- get_sample_files(muestra)
-        r1 <- sfiles$r1; r2 <- sfiles$r2
-
-        ws_r1 <- paste0(ws_home(user), "/.fastq_uploads/", muestra, "_R1.fastq.gz")
-        ws_r2 <- NULL  # NULL = single-end por defecto
-
-        if (!is.null(r1) && file.exists(r1)) {
-          alog("API", paste0("[BATCH] Upload R1: ", basename(r1), " — ", muestra))
-          up1 <- tryCatch(
-            bvbrc_upload_file(tok, user, r1),
-            error = function(e) list(success=FALSE, error=e$message))
-          if (isTRUE(up1$success)) {
-            ws_r1 <- up1$ws_path
-            alog("OK", paste0("[BATCH] R1 subido: ", muestra), up1$log_det)
-          } else {
-            alog("WARN", paste0("[BATCH] R1 upload fallido: ", muestra),
-                 up1$error %||% "sin detalle")
-          }
-        }
-
-        if (!is.null(r2) && file.exists(r2) && !identical(r2, r1)) {
-          alog("API", paste0("[BATCH] Upload R2: ", basename(r2), " — ", muestra))
-          up2 <- tryCatch(
-            bvbrc_upload_file(tok, user, r2),
-            error = function(e) list(success=FALSE, error=e$message))
-          if (isTRUE(up2$success)) {
-            ws_r2 <- up2$ws_path
-            alog("OK", paste0("[BATCH] R2 subido: ", muestra), up2$log_det)
-          } else {
-            alog("WARN", paste0("[BATCH] R2 upload fallido — modo single-end: ", muestra),
-                 up2$error %||% "sin detalle")
-          }
-        } else if (is.null(r2)) {
-          alog("DEBUG", paste0("[BATCH] R2 no disponible — modo single-end: ", muestra))
-        }
-
-        # ── Enviar un job por etapa ───────────────────────
-        for (j in seq_along(tools_sel)) {
-          tool_id <- tools_sel[j]
-          step_id <- BATCH_STEP_MAP[tool_id] %||% "calidad"
-          job_num <- (i - 1L) * length(tools_sel) + j
-
-          # ── Skip si ya existe un job completado ──────────────
-          if (!is.null(bvbrc_get_done_job(rv$jobs, tool_id, muestra))) {
-            alog("INFO", paste0("[BATCH] Skip (ya completado): ", tool_id, " — ", muestra))
-            n_ok <- n_ok + 1L
-            next
-          }
-
-          incProgress(
-            1 / n_total,
-            detail = paste0("Enviando ", job_num, "/", n_total,
-                            ": ", tool_id, " — ", muestra)
-          )
-
-          params <- tryCatch(switch(tool_id,
-            FastqUtils                  = bvbrc_params_fastqutil(user, ws_r1, ws_r2, muestra),
-            TaxonomicClassification     = bvbrc_params_taxonomy(user, ws_r1, ws_r2, muestra),
-            Assembly2                   = bvbrc_params_assembly(user, ws_r1, ws_r2, muestra),
-            MetagenomicReadMapping      = bvbrc_params_metareads(user, ws_r1, ws_r2, muestra),
-            ComprehensiveGenomeAnalysis = bvbrc_params_cga(user, ws_r1, ws_r2,
-                                                            organism, muestra),
-            list()
-          ), error = function(e) list())
-
-          res <- tryCatch(
-            bvbrc_submit_job(tok, tool_id, params, ws_home(user)),
-            error = function(e) list(success=FALSE, error=e$message))
-
-          if (isTRUE(res$success)) {
-            add_job(res$task_id, "bvbrc", tool_id, step_id,
-                    paste0("[Lote] ", tool_id, " — ", muestra),
-                    output_path = params$output_path,
-                    output_file = params$output_file,
-                    muestra     = muestra)
-            n_ok <- n_ok + 1L
-            alog("OK", paste0("[BATCH] Job enviado: ", tool_id, " — ", muestra),
-                 paste0("task_id: ", res$task_id,
-                        "\n", res$log_det %||% ""))
-          } else {
-            n_err <- n_err + 1L
-            alog("ERROR", paste0("[BATCH] Submit fallido: ", tool_id, " — ", muestra),
-                 res$error %||% "sin detalle")
-          }
-        }
-      }   # fin loop muestras
-    })   # fin withProgress
-
-    msg_fin <- paste0(n_ok, "/", n_total, " jobs enviados a BV-BRC")
-    if (n_err > 0) msg_fin <- paste0(msg_fin, " (", n_err, " errores — ver Log)")
-    alog("OK", "[BATCH] Lanzamiento por lotes completado",
-         paste0("Enviados: ", n_ok, " | Errores: ", n_err, " | Total: ", n_total))
-    showNotification(
-      tagList(icon("rocket"), " ", msg_fin),
-      type     = if (n_err == 0) "message" else "warning",
-      duration = 12)
-
-  }, ignoreInit = TRUE)
-
-  # ============================================================
   # PIPELINE AUTOMÁTICO (pasos 1→9, orden dependiente de resultados)
   # ============================================================
   #
@@ -3517,7 +3205,8 @@ server <- function(input, output, session) {
     Annotation              = "anotacion",
     MetagenomicReadMapping  = "resistoma",
     CoreGenomeMLST          = "mlst",
-    PhylogeneticTree        = "filogenia"
+    PhylogeneticTree        = "filogenia",
+    SeqComparison           = "genomica"
   )
 
   pipe_is_submitted <- function(m, tool) {
@@ -3530,6 +3219,17 @@ server <- function(input, output, session) {
     # Guardar de inmediato: si la app se cierra a mitad del envío, al
     # retomar no se re-envía lo que ya salió.
     tryCatch(isolate(state_save(rv)), error = function(e) NULL)
+  }
+
+  # ¿Un resultado global importado es utilizable? BV-BRC puede marcar
+  # "completed" una filogenia que no generó árbol.
+  resultado_global_valido <- function(jr) {
+    if (is.null(jr)) return(FALSE)
+    d <- jr$parsed$data
+    switch(jr$parsed$type %||% "",
+      newick   = is.character(d) && length(d) == 1 && grepl("^\\s*\\(.*;\\s*$", d),
+      genomica = is.list(d) && !is.null(d$total) && isTRUE(d$total > 0),
+      FALSE)
   }
 
   # Listar la carpeta de salida de un job: primero la oculta ".<nombre>"
@@ -3766,7 +3466,41 @@ server <- function(input, output, session) {
 
     done <- function(tool, m) !is.null(bvbrc_get_done_job(jobs, tool, m))
 
+    # ── Alcance: NULL = análisis completo; si no, solo las etapas pedidas
+    # desde el panel izquierdo. Sin clave de Galaxy, taxonomía y MLST se omiten.
+    etapas     <- ap$etapas
+    sin_galaxy <- is.null(isolate(rv$galaxy_key))
+    quiere <- function(step)
+      (is.null(etapas) || step %in% etapas) &&
+        !(sin_galaxy && step %in% c("taxonomia", "mlst"))
+    # Sobre los jobs actuales (no la copia del inicio del ciclo):
+    en_curso <- function(tool, m) job_en_curso(isolate(rv$jobs), tool, m)
+    # Enviado en este arranque y terminó en error (ya no se reintenta solo)
+    fallo <- function(tool, m)
+      pipe_is_submitted(m, tool) && !en_curso(tool, m) &&
+        any(vapply(isolate(rv$jobs), function(j)
+          isTRUE(j$tool == tool) && isTRUE((j$muestra %||% "") == m) &&
+          isTRUE(j$status %in% ST_ERROR), logical(1)))
+    # Sin ensamblado utilizable: no está, no viene en camino y no se va a enviar
+    ens_muerto <- function(m)
+      !done("Assembly2", m) && !en_curso("Assembly2", m) &&
+        (!quiere("ensamblado") || fallo("Assembly2", m))
+    anot_muerta <- function(m)
+      !done("Annotation", m) && !en_curso("Annotation", m) &&
+        (!quiere("anotacion") || fallo("Annotation", m) || ens_muerto(m))
+
+    # Jobs de comparativa registrados sin etapa (aparecían como "NA")
+    if (any(vapply(jobs, function(j)
+          isTRUE(j$tool == "SeqComparison") && !isTRUE(j$step == "genomica"), logical(1)))) {
+      jj <- isolate(rv$jobs)
+      for (i in seq_along(jj))
+        if (isTRUE(jj[[i]]$tool == "SeqComparison")) jj[[i]]$step <- "genomica"
+      rv$jobs <- jj; jobs <- jj
+    }
+
     # ── Olas A/B/C por muestra ──
+    PASO_A <- c(FastqUtils = "calidad", Assembly2 = "ensamblado",
+                MetagenomicReadMapping = "resistoma")
     for (m in ap$samples) {
       wsm   <- ap$ws[[m]] %||% list(r1 = NULL, r2 = NULL)
       ws_r1 <- wsm$r1; ws_r2 <- wsm$r2
@@ -3782,19 +3516,22 @@ server <- function(input, output, session) {
         MetagenomicReadMapping  = bvbrc_params_metareads(user, ws_r1, ws_r2, m)
       )
       for (tool in names(waveA)) {
-        if (!pipe_is_submitted(m, tool) && !done(tool, m))
+        if (quiere(PASO_A[[tool]]) && !pipe_is_submitted(m, tool) &&
+            !done(tool, m) && !en_curso(tool, m))
           pipe_submit(tok, user, tool, waveA[[tool]], m, paste0("[Auto] ", tool, " — ", m))
       }
 
       # Ola B — Anotación tras ensamblado
-      if (done("Assembly2", m) && !pipe_is_submitted(m, "Annotation") &&
-          !done("Annotation", m)) {
+      if (quiere("anotacion") && done("Assembly2", m) &&
+          !pipe_is_submitted(m, "Annotation") && !done("Annotation", m) &&
+          !en_curso("Annotation", m)) {
         # Releer: los envíos de este mismo ciclo ya modificaron rv$auto_pipe;
         # escribir la copia vieja borraba sus marcas y provocaba re-envíos.
         ap <- isolate(rv$auto_pipe)
         contigs <- ap$contigs[[m]] %||% pipe_find_contigs(tok, user, m)
         if (!is.null(contigs)) {
-          ap$contigs[[m]] <- contigs; rv$auto_pipe <- ap
+          # Una anotación nueva genera otro genome_id: descartar el guardado
+          ap$contigs[[m]] <- contigs; ap$genome_ids[[m]] <- NULL; rv$auto_pipe <- ap
           pipe_submit(tok, user, "Annotation",
                       bvbrc_params_annotation(user, contigs, organism, m),
                       m, paste0("[Auto] Annotation — ", m))
@@ -3815,15 +3552,16 @@ server <- function(input, output, session) {
       ap <- isolate(rv$auto_pipe)
 
       # Ola A (Galaxy) — Taxonomía con Kraken2
-      if (!pipe_is_submitted(m, "kraken2") && !pipe_galaxy_done("kraken2", m)) {
+      if (quiere("taxonomia") && !pipe_is_submitted(m, "kraken2") &&
+          !pipe_galaxy_done("kraken2", m) && !en_curso("kraken2", m)) {
         galaxy_cupo <- galaxy_cupo - 1L
         pipe_submit_kraken2(m)
         next
       }
 
       # Ola C — MLST (Galaxy) tras el ensamblado: usa los contigs
-      if (done("Assembly2", m) && !pipe_is_submitted(m, "mlst") &&
-          !pipe_galaxy_done("mlst", m)) {
+      if (quiere("mlst") && done("Assembly2", m) && !pipe_is_submitted(m, "mlst") &&
+          !pipe_galaxy_done("mlst", m) && !en_curso("mlst", m)) {
         ctg <- ap$contigs[[m]] %||% pipe_find_contigs(tok, user, m)
         if (!is.null(ctg)) {
           ap$contigs[[m]] <- ctg; rv$auto_pipe <- ap
@@ -3839,9 +3577,12 @@ server <- function(input, output, session) {
     ap <- isolate(rv$auto_pipe)   # releer por si genome_ids cambió
     # Recoger el genome_id de cada anotación terminada: sin esto genome_ids
     # quedaba siempre vacío y la filogenia/comparativa nunca se lanzaban.
+    quiere_filo <- quiere("filogenia") || quiere("alineamiento")
+    quiere_comp <- quiere("genomica")
     gid_nuevo <- FALSE
     for (m in ap$samples) {
-      if (done("Annotation", m) && is.null(ap$genome_ids[[m]])) {
+      if ((quiere_filo || quiere_comp) &&
+          done("Annotation", m) && is.null(ap$genome_ids[[m]])) {
         gid <- tryCatch(pipe_find_genome_id(tok, user, m), error = function(e) NULL)
         if (!is.null(gid)) {
           ap$genome_ids[[m]] <- gid; gid_nuevo <- TRUE
@@ -3850,45 +3591,156 @@ server <- function(input, output, session) {
       }
     }
     if (gid_nuevo) rv$auto_pipe <- ap
+    # Listas las anotaciones: terminadas, o sin posibilidad de llegar (fallaron
+    # o no se van a enviar). Una cepa sin anotación no debe dejar a toda la
+    # sesión sin filogenia ni comparativa: se excluye y se avisa.
     all_annot_done <- length(ap$samples) > 0 &&
-      all(vapply(ap$samples, function(m) done("Annotation", m), logical(1)))
+      all(vapply(ap$samples, function(m)
+        done("Annotation", m) || anot_muerta(m), logical(1)))
+    excl <- Filter(function(m) !done("Annotation", m), ap$samples)
+    if ((quiere_filo || quiere_comp) && all_annot_done && length(excl) &&
+        !identical(ap$excl_avisado, excl)) {
+      alog("WARN", paste0("[PIPE] ", length(excl), " muestra(s) sin anotación quedan fuera ",
+                          "de la filogenia y la comparativa"),
+           paste(excl, collapse = ", "))
+      ap$excl_avisado <- excl; rv$auto_pipe <- ap
+    }
     gids <- unique(unlist(ap$genome_ids, use.names = FALSE))
 
-    if (all_annot_done && length(gids) >= 2 &&
-        !("PhylogeneticTree" %in% ap$global)) {
-      okp <- pipe_submit(tok, user, "PhylogeneticTree",
-                  bvbrc_params_phylogeny(user, as.list(gids), "filogenia_auto"),
-                  NULL, "[Auto] Filogenia (todas las muestras)")
-      if (okp) {
-        ap$global <- unique(c(ap$global, "PhylogeneticTree")); rv$auto_pipe <- ap
-        alog("INFO", "[PIPE] Alineamiento (paso 6) resuelto dentro de la filogenia",
-             "PhylogeneticTree calcula el alineamiento múltiple de genes core.")
-      }
+    # ── Salidas globales que debe producir la sesión ──
+    #   filogenia_auto            → un árbol con todas las cepas
+    #   comparativa_auto_<k>      → comparación de proteomas por lotes
+    #     (referencia + hasta 9 genomas por job; todos los lotes comparten la
+    #      referencia para poder combinarlos, ver combinar_comparativas()).
+    gord <- unique(unlist(ap$genome_ids[intersect(ap$samples, names(ap$genome_ids))],
+                          use.names = FALSE))
+    ref_g  <- if (length(gord)) gord[1] else NULL
+    grupos <- if (length(gord) >= 2)
+                split(gord[-1], ceiling(seq_along(gord[-1]) / 9)) else list()
+    salidas <- if (length(gord) >= 2)
+                 as.character(c(
+                   if (quiere_filo) "filogenia_auto",
+                   if (quiere_comp) paste0("comparativa_auto_", seq_along(grupos))))
+               else character(0)
+
+    # Estado de una salida global según sus jobs (incluye reintentos "_rN"):
+    #   "activo" en cola / corriendo / terminado pendiente de importar
+    #   "ok"     terminado con resultado utilizable
+    #   "falta"  sin enviar, fallido, o terminado SIN resultado (p. ej. una
+    #            filogenia "completed" que no generó árbol)
+    jobs_de <- function(base) Filter(function(j)
+      isTRUE(j$platform == "bvbrc") &&
+        grepl(paste0("^", base, "(_r[0-9]+)?$"), j$output_file %||% ""),
+      isolate(rv$jobs))
+    estado_salida <- function(base) {
+      js  <- jobs_de(base); res <- isolate(rv$job_results)
+      fin <- c("completed", "FINISHED", "ok", "done")
+      act <- c("queued", "running", "RUNNING", "QUEUED", "submitted",
+               "in_progress", "in-progress", "Q", "R")
+      if (any(vapply(js, function(j) isTRUE(j$status %in% act) ||
+                       (isTRUE(j$status %in% fin) && is.null(res[[j$job_id]])), logical(1))))
+        return("activo")
+      if (any(vapply(js, function(j) isTRUE(j$status %in% fin) &&
+                       resultado_global_valido(res[[j$job_id]]), logical(1))))
+        return("ok")
+      "falta"
     }
-    if (all_annot_done && length(gids) >= 2 &&
-        !("SeqComparison" %in% ap$global)) {
-      ok9 <- pipe_submit(tok, user, "SeqComparison",
-                  bvbrc_params_proteome(user, gids[[1]], gids[[min(2,length(gids))]],
-                                        "comparativa_auto"),
-                  NULL, "[Auto] Gen. Comparativa")
-      if (ok9) { ap$global <- unique(c(ap$global, "SeqComparison")); rv$auto_pipe <- ap }
+    # n_tot: envíos acumulados (define el sufijo "_rN"). intentos_de: los de
+    # ESTE arranque; cada vez que el usuario lanza se conceden 3 intentos nuevos.
+    n_tot <- function(base)
+      max(isolate(rv$auto_pipe)$global_tries[[base]] %||% 0L, length(jobs_de(base)))
+    intentos_de <- function(base)
+      max(0L, n_tot(base) - (isolate(rv$auto_pipe)$global_prev[[base]] %||% 0L))
+
+    est <- vapply(salidas, estado_salida, character(1))
+    pendientes <- salidas[est == "falta" &
+                          vapply(salidas, intentos_de, numeric(1)) < 3]
+
+    # Un genoma recién anotado tarda en quedar COMPLETO en la base de datos de
+    # BV-BRC: primero aparece el registro y después se van cargando sus genes.
+    # Enviar antes produce árboles sin genes compartidos y comparativas que
+    # fallan; se espera a que todos los genes de todos los genomas estén.
+    indexados <- FALSE
+    if (all_annot_done && length(pendientes)) {
+      ya_ok    <- intersect(ap$idx_ok %||% character(0), gord)
+      nuevos   <- tryCatch(bvbrc_genomes_indexed(tok, setdiff(gord, ya_ok)),
+                           error = function(e) character(0))
+      listos   <- union(ya_ok, nuevos)
+      pend_idx <- setdiff(gord, listos)
+      indexados <- !length(pend_idx)
+      a <- isolate(rv$auto_pipe)
+      cambio <- !identical(a$idx_pend, length(pend_idx))
+      a$idx_ok <- listos; a$idx_pend <- length(pend_idx); rv$auto_pipe <- a
+      if (!indexados && cambio)
+        alog("INFO", paste0("[PIPE] Esperando a que BV-BRC termine de indexar ",
+                            length(pend_idx), " de ", length(gord), " genomas anotados"),
+             "La filogenia y la comparativa se enviarán solas cuando estén completos.")
+    }
+
+    if (indexados) {
+      for (base in pendientes) {
+        n   <- n_tot(base)
+        nom <- if (n == 0) base else paste0(base, "_r", n + 1L)
+        if (base == "filogenia_auto") {
+          par <- bvbrc_params_phylogeny(user, as.list(gord), nom)
+          # En los reintentos se tolera que hasta 2 genomas no tengan (o tengan
+          # duplicado) un gen: un solo genoma atípico no debe dejar sin árbol.
+          if (n > 0) { par$max_genomes_missing <- 2L; par$max_allowed_dups <- 2L }
+          tool <- "PhylogeneticTree"
+          lab  <- paste0("[Auto] Filogenia (", length(gord), " cepas)",
+                         if (n > 0) paste0(" — intento ", n + 1L) else "")
+        } else {
+          k    <- as.integer(sub("^comparativa_auto_", "", base))
+          par  <- bvbrc_params_proteome(user, c(ref_g, grupos[[k]]), nom)
+          tool <- "SeqComparison"
+          lab  <- paste0("[Auto] Gen. Comparativa — lote ", k, "/", length(grupos),
+                         if (n > 0) paste0(" — intento ", n + 1L) else "")
+        }
+        okg <- pipe_submit(tok, user, tool, par, NULL, lab)
+        a <- isolate(rv$auto_pipe)
+        a$global_tries[[base]] <- n + 1L
+        if (isTRUE(okg)) a$global <- unique(c(a$global, tool))
+        rv$auto_pipe <- a
+        if (!isTRUE(okg) && intentos_de(base) >= 3L)
+          alog("WARN", paste0("[PIPE] ", base, ": 3 intentos sin éxito — no se reintenta"),
+               "Revisa el error anterior; se puede lanzar manualmente desde su pestaña.")
+        if (isTRUE(okg) && base == "filogenia_auto")
+          alog("INFO", "[PIPE] Alineamiento (paso 6) resuelto dentro de la filogenia",
+               "PhylogeneticTree calcula el alineamiento múltiple de genes core.")
+      }
     }
 
     # ── ¿Pipeline terminado? ──
     ap <- isolate(rv$auto_pipe)
+    # Una etapa por muestra está resuelta si no se pidió, terminó, falló tras
+    # enviarse en este arranque, o (anotación/MLST) no tendrá ensamblado.
+    res <- function(step, ok, tool, m, dep = FALSE)
+      !quiere(step) || ok || fallo(tool, m) || (dep && ens_muerto(m))
     per_sample_done <- all(vapply(ap$samples, function(m)
-      done("FastqUtils", m) && pipe_galaxy_done("kraken2", m) &&
-      done("Assembly2", m) && done("Annotation", m) &&
-      done("MetagenomicReadMapping", m) && pipe_galaxy_done("mlst", m),
+      res("calidad",    done("FastqUtils", m),             "FastqUtils", m) &&
+      res("taxonomia",  pipe_galaxy_done("kraken2", m),    "kraken2", m) &&
+      res("ensamblado", done("Assembly2", m),              "Assembly2", m) &&
+      res("resistoma",  done("MetagenomicReadMapping", m), "MetagenomicReadMapping", m) &&
+      res("anotacion",  done("Annotation", m),             "Annotation", m, dep = TRUE) &&
+      res("mlst",       pipe_galaxy_done("mlst", m),       "mlst", m, dep = TRUE),
       logical(1)))
-    global_done <- all(c("PhylogeneticTree","SeqComparison") %in% ap$global)
+    # Con etapas globales pedidas, esperar a que las anotaciones se resuelvan
+    if ((quiere_filo || quiere_comp) && !all_annot_done) per_sample_done <- FALSE
+    # Terminadas las salidas globales: con resultado, o con los 3 intentos agotados
+    # (nunca mientras haya un envío todavía corriendo o por importar)
+    global_done <- all(vapply(salidas, function(b) {
+      es <- estado_salida(b)
+      es == "ok" || (es != "activo" && intentos_de(b) >= 3) }, logical(1)))
     if (length(ap$samples) > 0 && per_sample_done && global_done) {
       ap$active <- FALSE; rv$auto_pipe <- ap
-      alog("OK", "[PIPE] Pipeline automático COMPLETADO",
-           paste0("Todas las etapas 1→9 finalizadas para ",
-                  paste(ap$samples, collapse = ", ")))
+      que <- if (is.null(etapas)) "Análisis completo (1→9)"
+             else paste0("Etapa(s) ", paste(vapply(etapas, etapa_nombre, ""), collapse = ", "))
+      alog("OK", paste0("[PIPE] ", que, " — TERMINADO"),
+           paste0("Muestras: ", paste(ap$samples, collapse = ", "),
+                  "\nSi alguna muestra falló aparece como ERROR más arriba en este log."))
+      tryCatch(isolate(state_save(rv)), error = function(e) NULL)
       showNotification(
-        tagList(icon("check-circle"), " Pipeline automático completado (1→9)."),
+        tagList(icon("check-circle"), " ", que, ": terminado."),
         type = "message", duration = 12)
     }
     invisible()
@@ -3906,7 +3758,9 @@ server <- function(input, output, session) {
   })
 
   # ── Arrancar el pipeline (reutilizable: botón y asistente) ──
-  pipe_arrancar <- function(organismo = NULL) {
+  # etapas = NULL lanza el análisis completo; un vector de ids de etapa
+  # (p. ej. "ensamblado") lanza solo esas, para todas las muestras.
+  pipe_arrancar <- function(organismo = NULL, etapas = NULL) {
     if (length(rv$muestras) == 0) {
       showNotification("Carga archivos FASTQ primero.", type = "warning", duration = 4); return(invisible(FALSE))
     }
@@ -3917,9 +3771,16 @@ server <- function(input, output, session) {
     }
     muestras <- rv$muestras
     organism <- organismo %||% input$proy_organismo %||% "Unknown"
+    prev     <- rv$auto_pipe
+    que <- if (is.null(etapas)) "Análisis completo"
+           else paste0("Etapa(s) ", paste(vapply(etapas, etapa_nombre, ""), collapse = ", "))
+    # Solo estas etapas leen los FASTQ desde BV-BRC; para las demás no hace
+    # falta subir nada (la taxonomía usa el archivo local; el resto, contigs).
+    necesita_fastq <- is.null(etapas) ||
+      any(etapas %in% c("calidad", "ensamblado", "resistoma"))
 
     showModal(modalDialog(
-      title = tagList(icon("robot"), " Iniciando pipeline automático..."),
+      title = tagList(icon("robot"), paste0(" Iniciando: ", que, "...")),
       tags$p(icon("spinner", class = "fa-spin"),
              " Preparando archivos y lanzando las primeras etapas..."),
       tags$small(style = "color:#888;",
@@ -3959,32 +3820,43 @@ server <- function(input, output, session) {
     for (m in muestras) {
       sfiles <- get_sample_files(m)
       r1 <- sfiles$r1; r2 <- sfiles$r2
-      ws_r1 <- subir_o_reusar(r1, m, "R1")
+      ws_r1 <- if (necesita_fastq) subir_o_reusar(r1, m, "R1") else NULL
       ws_r2 <- if (!is.null(ws_r1) && !is.null(r2) && !identical(r2, r1))
                  subir_o_reusar(r2, m, "R2") else NULL
       if (is.null(ws_r1)) {
         # Sin archivo local (o subida fallida): ruta determinista de respaldo
         ws_r1 <- paste0(ws_up_dir, "/", m, "_R1.fastq.gz")
-        if (is.null(bvbrc_get_done_job(rv$jobs, "FastqUtils", m)))
+        if (necesita_fastq && is.null(bvbrc_get_done_job(rv$jobs, "FastqUtils", m)))
           alog("ERROR", paste0("[PIPE] Sin R1 disponible en BV-BRC para: ", m),
                "Revisa el archivo local y vuelve a iniciar el pipeline para reintentar la subida.")
       }
       ws_map[[m]] <- list(r1 = ws_r1, r2 = ws_r2)
     }
 
+    # Lo ya averiguado en arranques anteriores se conserva (rutas de contigs,
+    # genome_ids, genomas indexados): evita decenas de consultas repetidas.
+    conserva <- function(x) (x[intersect(names(x), muestras)]) %||% list()
+    # Envíos globales previos: cada arranque concede 3 intentos nuevos
+    gj <- vapply(rv$jobs, function(j)
+      sub("_r[0-9]+$", "", as.character(j$output_file %||% "")[1]), character(1))
+    gj <- gj[grepl("^(filogenia_auto|comparativa_auto_[0-9]+)$", gj)]
     rv$auto_pipe <- list(
       active = TRUE, samples = muestras, organism = organism,
-      ws = ws_map, submitted = list(), contigs = list(),
-      genome_ids = list(), global = character(0), started_at = Sys.time()
+      ws = ws_map, submitted = list(),
+      contigs = conserva(prev$contigs), genome_ids = conserva(prev$genome_ids),
+      idx_ok = prev$idx_ok, global = character(0),
+      global_prev = as.list(table(gj)), etapas = etapas,
+      started_at = Sys.time()
     )
     tryCatch(state_save(rv), error = function(e) NULL)
     removeModal()
-    alog("OK", "[PIPE] Pipeline automático INICIADO",
+    alog("OK", paste0("[PIPE] ", que, " — INICIADO"),
          paste0("Muestras: ", paste(muestras, collapse = ", "),
                 "\nOrganismo: ", organism))
     showNotification(
-      tagList(icon("robot"), " Pipeline automático iniciado. Las etapas se ",
-              "lanzarán solas según terminen sus dependencias."),
+      tagList(icon("robot"), " ", que, " iniciado. ",
+              if (is.null(etapas)) "Las etapas se lanzarán solas según terminen sus dependencias."
+              else "Los resultados se descargarán solos al terminar."),
       type = "message", duration = 10)
 
     # Primer avance inmediato (no esperar 45 s)
@@ -3995,13 +3867,11 @@ server <- function(input, output, session) {
     invisible(TRUE)
   }
 
-  observeEvent(input$btn_auto_pipeline, pipe_arrancar(), ignoreInit = TRUE)
-
   # ── Botón: detener pipeline automático ──
   observeEvent(input$btn_auto_pipeline_stop, {
     ap <- rv$auto_pipe
     if (!isTRUE(ap$active)) {
-      showNotification("El pipeline automático no está activo.", type = "message", duration = 4)
+      showNotification("No hay ningún análisis automático en curso.", type = "message", duration = 4)
       return()
     }
     ap$active <- FALSE; rv$auto_pipe <- ap
@@ -4020,7 +3890,7 @@ server <- function(input, output, session) {
     if (!isTRUE(ap$active) && is.null(ap$started_at)) {
       return(div(class = "alert alert-secondary",
                  style = "padding:7px 10px;font-size:12px;margin-bottom:6px;",
-        icon("info-circle"), " Pipeline automático inactivo."))
+        icon("info-circle"), " Listo para iniciar."))
     }
     jobs <- rv$jobs
     done <- function(tool, m) !is.null(bvbrc_get_done_job(jobs, tool, m))
@@ -4034,13 +3904,15 @@ server <- function(input, output, session) {
         as.integer(pipe_galaxy_done("mlst", m)), integer(1)))
       else 0L
     pct <- if (n_cells > 0) round(100 * n_ok / n_cells) else 0
-    estado <- if (isTRUE(ap$active)) "EN CURSO" else "detenido/completado"
+    estado <- if (isTRUE(ap$active)) "EN CURSO" else "detenido / terminado"
+    alcance <- if (is.null(ap$etapas)) "Análisis completo"
+               else paste0("Etapa(s) ", paste(vapply(ap$etapas, etapa_nombre, ""), collapse = ", "))
     cls    <- if (isTRUE(ap$active)) "alert-info" else "alert-success"
     div(class = paste("alert", cls),
         style = "padding:8px 12px;font-size:12px;margin-bottom:6px;",
       icon(if (isTRUE(ap$active)) "spinner" else "check-circle",
            class = if (isTRUE(ap$active)) "fa-spin" else NULL),
-      strong(paste0(" Pipeline ", estado, " — ")),
+      strong(paste0(" ", alcance, " ", estado, " — ")),
       paste0(n_ok, "/", n_cells, " etapas por muestra completadas (", pct, "%). "),
       if (length(ap$global))
         paste0("Global: ", paste(ap$global, collapse = ", "), ".")
