@@ -617,3 +617,36 @@ parse_newick <- function(content) {
   if (!grepl("^\\(.*;$", nwk)) return(NULL)
   nwk
 }
+
+# ---- Matriz de identidad a partir de un alineamiento múltiple (FASTA) ----
+# Devuelve list(ident = matriz % identidad, dif = matriz nº de diferencias,
+# largo = columnas del alineamiento) o NULL si el texto no es un alineamiento
+# (menos de 2 secuencias o longitudes distintas). Las posiciones donde alguna
+# de las dos secuencias tiene hueco ("-") o residuo desconocido no se cuentan.
+matriz_identidad_fasta <- function(txt) {
+  if (!is.character(txt) || length(txt) != 1 || !grepl("^\\s*>", txt)) return(NULL)
+  ln  <- strsplit(gsub("\r", "", txt), "\n", fixed = TRUE)[[1]]
+  ln  <- ln[nzchar(trimws(ln))]
+  cab <- grepl("^>", ln)
+  if (sum(cab) < 2) return(NULL)
+  ids  <- sub("^>\\s*(\\S+).*$", "\\1", ln[cab])
+  grp  <- cumsum(cab)
+  seqs <- vapply(split(ln[!cab], grp[!cab]), function(x)
+    toupper(gsub("\\s", "", paste(x, collapse = ""))), character(1))
+  if (length(seqs) != length(ids)) return(NULL)
+  L <- unique(nchar(seqs))
+  if (length(L) != 1 || L < 1) return(NULL)
+  M <- do.call(rbind, strsplit(seqs, "", fixed = TRUE))
+  val <- !(M %in% c("-", ".", "X", "N", "?")); dim(val) <- dim(M)
+  n <- length(ids)
+  ident <- matrix(100, n, n, dimnames = list(ids, ids))
+  dif   <- matrix(0L,  n, n, dimnames = list(ids, ids))
+  for (i in seq_len(n - 1)) for (j in (i + 1):n) {
+    ok <- val[i, ] & val[j, ]
+    d  <- sum(M[i, ok] != M[j, ok])
+    p  <- if (any(ok)) 100 * (1 - d / sum(ok)) else NA_real_
+    ident[i, j] <- ident[j, i] <- p
+    dif[i, j]   <- dif[j, i]   <- d
+  }
+  list(ident = ident, dif = dif, largo = L)
+}

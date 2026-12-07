@@ -774,8 +774,8 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = "Distribución funcional COG", status = "info", solidHeader = TRUE, width = 8,
-              plotlyOutput("plot_anotacion", height = "320px")),
+          box(title = "Genes anotados por muestra", status = "info", solidHeader = TRUE, width = 8,
+              plotlyOutput("plot_anotacion", height = "420px")),
           box(title = "Resumen", status = "success", solidHeader = TRUE, width = 4,
               uiOutput("resumen_anotacion"))
         ),
@@ -799,8 +799,8 @@ ui <- dashboardPage(
             )
           ),
           column(8,
-            box(title = "Perfil de resistencia", status = "danger", solidHeader = TRUE, width = NULL,
-              h5("Mapa S/I/R por grupo de antibióticos:"),
+            box(title = "Resistoma completo — detalle", status = "danger", solidHeader = TRUE, width = NULL,
+              h5("Genes de resistencia detectados en todas las muestras:"),
               DTOutput("tabla_resistencia"),
               br(),
               fluidRow(
@@ -825,8 +825,8 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = "Mapa de calor — Resistencia antimicrobiana", status = "danger", solidHeader = TRUE, width = 12,
-              plotlyOutput("plot_resistoma", height = "380px"))
+          box(title = "Resistoma completo — genes presentes por cepa", status = "danger", solidHeader = TRUE, width = 12,
+              plotlyOutput("plot_resistoma", height = "680px"))
         ),
         nav_buttons("resistoma")
       ),
@@ -870,8 +870,12 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = "Matriz de identidad", status = "info", solidHeader = TRUE, width = 12,
-              plotlyOutput("plot_alineamiento", height = "340px"))
+          box(title = "Matriz de identidad — proteínas de los 100 genes core",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plot_alineamiento", height = "560px")),
+          box(title = "Matriz de identidad — nucleótidos de los 100 genes core",
+              status = "info", solidHeader = TRUE, width = 6,
+              plotlyOutput("plot_alineamiento_nt", height = "560px"))
         ),
         nav_buttons("alineamiento")
       ),
@@ -1011,10 +1015,10 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = "Heatmap ANI", status = "info", solidHeader = TRUE, width = 7,
-              plotlyOutput("plot_ani", height = "380px")),
+          box(title = "Identidad entre genomas", status = "info", solidHeader = TRUE, width = 7,
+              plotlyOutput("plot_ani", height = "520px")),
           box(title = "Pangenoma", status = "success", solidHeader = TRUE, width = 5,
-              plotlyOutput("plot_pangenoma", height = "380px"))
+              plotlyOutput("plot_pangenoma", height = "520px"))
         ),
         nav_buttons("genomica")
       ),
@@ -1029,43 +1033,23 @@ ui <- dashboardPage(
             "Genera un documento con todos los resultados, gráficas y observaciones de cada etapa.")
         ),
         fluidRow(
-          box(title = "Configuración", status = "primary", solidHeader = TRUE, width = 4,
-            textInput("rep_titulo",  "Título",    value = "Reporte de Análisis Bioinformático — VEV"),
-            textInput("rep_autor",   "Autor(es)", placeholder = "Nombre del analista"),
-            dateInput("rep_fecha",   "Fecha",     value = Sys.Date()),
-            textAreaInput("rep_resumen", "Resumen ejecutivo:", rows = 4,
-              placeholder = "Breve descripción de resultados principales..."),
-            selectInput("rep_formato", "Formato:",
-              choices = c("HTML (recomendado)"="html_document",
-                          "PDF (requiere LaTeX)"="pdf_document",
-                          "Word (.docx)"="word_document")),
-            hr(),
-            h5("Secciones a incluir:"),
-            checkboxGroupInput("rep_secciones", NULL,
-              choices = c("Control de Calidad"="calidad","Análisis Taxonómico"="taxonomia",
-                          "Ensamblado"="ensamblado","Anotación"="anotacion",
-                          "Resistoma"="resistoma","Alineamiento"="alineamiento",
-                          "MLST"="mlst","Filogenia"="filogenia",
-                          "Genómica Comparativa"="genomica"),
-              selected = PASOS_IDS),
-            br(),
-            actionButton("generar_reporte", "Generar Reporte", icon = icon("download"),
-                         class = "btn-success btn-lg", style = "width:100%;"),
-            br(), br(),
-            uiOutput("reporte_descarga")
-          ),
-          box(title = "Vista previa", status = "info", solidHeader = TRUE, width = 8,
-              uiOutput("preview_reporte"))
-        ),
-        # ══════════ REPORTE FINAL COMPLETO ══════════
-        fluidRow(
-          box(title = tagList(icon("file-medical-alt"), " Reporte final completo (HTML)"),
+          box(title = tagList(icon("file-medical-alt"), " Reporte final (HTML)"),
               status = "success", solidHeader = TRUE, width = 12,
             div(class = "alert alert-success", style = "padding:9px 13px;font-size:13px;",
               icon("check-circle"),
-              " Documento con ", tags$b("las 9 etapas ordenadas"),
-              ", tablas, gráficas e interpretación automática, generado a partir de los ",
+              " Un solo documento con ", tags$b("las 9 etapas ordenadas"),
+              ", tablas, gráficas (incluidas las matrices de identidad de proteínas y de ",
+              "nucleótidos y el árbol) e interpretación automática, generado a partir de los ",
               tags$b("resultados reales"), " importados de BV-BRC y Galaxy."),
+            fluidRow(
+              column(5, textInput("rep_titulo", "Título", width = "100%",
+                                  value = "Reporte de Análisis Bioinformático — VEV")),
+              column(4, textInput("rep_autor", "Autor(es)", width = "100%",
+                                  placeholder = "Nombre del analista")),
+              column(3, dateInput("rep_fecha", "Fecha", value = Sys.Date(), width = "100%"))
+            ),
+            textAreaInput("rep_resumen", "Resumen ejecutivo (opcional):", rows = 3, width = "100%",
+              placeholder = "Breve descripción de resultados principales..."),
             uiOutput("etapas_check_ui"),
             br(),
             fluidRow(

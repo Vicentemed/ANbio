@@ -32,6 +32,44 @@ tabla <- function(df, ...) {
     kable_styling(bootstrap_options = c("striped","hover","bordered"),
                   full_width = FALSE, position = "left")
 }
+# Muestras en orden natural (1_S1, 2_S2, ..., 10_S10, ..., ACINE1...) y no
+# alfabético; con muchas muestras los nombres del eje X van a 45 grados.
+ord_m <- function(x) {
+  x <- as.character(x)
+  factor(x, levels = unique(x[order(suppressWarnings(as.numeric(sub("[^0-9].*$", "", x))), x)]))
+}
+eje45 <- theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+n_m <- length(d$muestras %||% character(0))
+# Alto de figura según el nº de muestras (para listas verticales)
+alto <- function(base, por = 0.22, min_n = 12) base + por * max(0, n_m - min_n)
+
+# Mapa de calor de una matriz de identidad: list(ident, dif, largo)
+heat_ident <- function(mi, unidad) {
+  ord <- tryCatch(stats::hclust(stats::as.dist(mi$dif))$order,
+                  error = function(e) seq_len(nrow(mi$ident)))
+  nm <- rownames(mi$ident)[ord]
+  lg <- expand.grid(A = nm, B = nm, stringsAsFactors = FALSE)
+  lg$Dif   <- mi$dif[cbind(lg$A, lg$B)]
+  lg$Ident <- mi$ident[cbind(lg$A, lg$B)]
+  lg$A <- factor(lg$A, levels = nm); lg$B <- factor(lg$B, levels = rev(nm))
+  mx <- max(lg$Dif, na.rm = TRUE)
+  ggplot(lg, aes(x = A, y = B, fill = Dif)) +
+    geom_tile(color = "white", linewidth = .3) +
+    geom_text(aes(label = Dif, color = Dif > mx * .6), size = if (length(nm) > 16) 2.3 else 3,
+              show.legend = FALSE) +
+    scale_color_manual(values = c(`FALSE` = "#1B2631", `TRUE` = "white")) +
+    scale_fill_gradient(low = "#EAF2F8", high = "#1A5276",
+                        name = paste0("Diferencias\n(", unidad, ")")) +
+    coord_fixed() +
+    labs(x = NULL, y = NULL,
+         subtitle = paste0(length(nm), " cepas · ", format(mi$largo, big.mark = ","),
+                           " posiciones alineadas · identidad mínima ",
+                           sprintf("%.4f", min(mi$ident, na.rm = TRUE)), " %")) +
+    theme_minimal(base_size = 11) + eje45 +
+    theme(panel.grid = element_blank())
+}
+hay_mi <- function(mi) is.list(mi) && is.matrix(mi$ident) && nrow(mi$ident) >= 2
+
 hay <- function(x) !is.null(x) && ((is.data.frame(x) && nrow(x) > 0) ||
                                    (!is.data.frame(x) && length(x) > 0))
 sin_datos <- function(txt = "Esta etapa no produjo resultados.")
@@ -61,6 +99,11 @@ info <- data.frame(
     "BV-BRC · Galaxy (usegalaxy.org)"
   ), stringsAsFactors = FALSE)
 tabla(info, col.names = c("", ""))
+```
+
+```{r resumen_ejecutivo, results='asis'}
+if (nchar(trimws(d$resumen %||% "")) > 0)
+  cat("## Resumen ejecutivo\n\n", d$resumen, "\n\n")
 ```
 
 ```{r etapas_estado, results='asis'}
@@ -94,12 +137,15 @@ if (hay(d$calidad)) {
 ```{r p1_plot, fig.cap="Figura 1. Lecturas obtenidas por muestra (millones).", eval=hay(d$calidad)}
 df <- d$calidad
 if ("Reads_M" %in% names(df) && any(!is.na(df$Reads_M))) {
+  df$Muestra <- ord_m(df$Muestra)
   ggplot(df, aes(x = Muestra, y = Reads_M, fill = Muestra)) +
     geom_col(width = .6, show.legend = FALSE) +
-    geom_text(aes(label = round(Reads_M, 2)), vjust = -.4, fontface = "bold") +
+    geom_text(aes(label = round(Reads_M, 2)), vjust = -.4, fontface = "bold",
+              size = if (nrow(df) > 14) 2.9 else 4) +
     scale_fill_manual(values = rep(PAL, 9)[seq_len(nrow(df))]) +
+    scale_y_continuous(expand = expansion(mult = c(0, .1))) +
     labs(title = "Lecturas por muestra", y = "Millones de lecturas", x = "") +
-    theme_minimal(base_size = 13)
+    theme_minimal(base_size = 13) + eje45
 }
 ```
 
@@ -122,12 +168,42 @@ if (hay(d$taxonomia)) {
 ```{r p2_plot, fig.cap="Figura 2. Contaminación por muestra. La línea roja marca el umbral máximo (5 %).", eval=hay(d$taxonomia)}
 df <- d$taxonomia
 if ("Contaminacion" %in% names(df) && any(!is.na(df$Contaminacion))) {
+  df$Muestra <- ord_m(df$Muestra)
   ggplot(df, aes(x = Muestra, y = Contaminacion, fill = Contaminacion > 5)) +
     geom_col(width = .6) +
     geom_hline(yintercept = 5, linetype = "dashed", color = ROJO, linewidth = 1) +
     scale_fill_manual(values = c(`FALSE` = VERDE, `TRUE` = ROJO), name = "> 5 %") +
     labs(title = "Contaminación (%)", y = "%", x = "") +
-    theme_minimal(base_size = 13)
+    theme_minimal(base_size = 13) + eje45 + theme(legend.position = "bottom")
+}
+```
+
+```{r p2_especie, fig.cap="Figura 2b. Especie asignada y porcentaje de lecturas que la respaldan, por muestra.", eval=hay(d$taxonomia), fig.height=5.2}
+df <- d$taxonomia
+if (all(c("Especie", "Confianza") %in% names(df)) && any(!is.na(df$Confianza))) {
+  df$Muestra <- ord_m(df$Muestra)
+  ggplot(df, aes(x = Muestra, y = Confianza, fill = Especie)) +
+    geom_col(width = .6) +
+    geom_text(aes(label = round(Confianza, 1)), vjust = -.4, size = 2.8) +
+    scale_fill_manual(values = rep(c(AZUL, "#E67E22", "#9B59B6", "#16A085", ROJO), 5)) +
+    scale_y_continuous(limits = c(0, 108), breaks = seq(0, 100, 25)) +
+    labs(title = "Identificación taxonómica", y = "% de lecturas", x = "", fill = "") +
+    theme_minimal(base_size = 13) + eje45 +
+    theme(legend.position = "bottom", legend.text = element_text(face = "italic"))
+}
+```
+
+```{r p2_obs, results='asis', eval=hay(d$taxonomia)}
+df <- d$taxonomia
+if ("Especie" %in% names(df)) {
+  tb <- sort(table(df$Especie), decreasing = TRUE)
+  cat("**Especies identificadas:** ",
+      paste0("*", names(tb), "* (", as.integer(tb), ")", collapse = " · "), "\n\n", sep = "")
+  if (length(tb) > 1) {
+    otras <- df$Muestra[df$Especie != names(tb)[1]]
+    cat("> ⚠️ Muestras con una especie distinta a la mayoritaria: **",
+        paste(otras, collapse = ", "), "** — revisar posible contaminación o mezcla.\n\n", sep = "")
+  }
 }
 ```
 
@@ -144,7 +220,7 @@ if (hay(d$ensamblado)) {
 } else sin_datos("No se importaron métricas de ensamblado.")
 ```
 
-```{r p3_plot, fig.cap="Figura 3. Métricas del ensamblado frente a los umbrales de la guía (línea roja).", eval=hay(d$ensamblado), fig.height=4.2}
+```{r p3_plot, fig.cap="Figura 3. Métricas del ensamblado frente a los umbrales de la guía (línea roja).", eval=hay(d$ensamblado), fig.height=8.5}
 df <- d$ensamblado
 cols <- intersect(c("Contigs","N50_kb","Profundidad"), names(df))
 if (length(cols)) {
@@ -153,16 +229,40 @@ if (length(cols)) {
   um <- data.frame(Metrica = c("Contigs","N50_kb","Profundidad"),
                    Umbral  = c(200, 50, 30))
   um <- um[um$Metrica %in% cols, ]
+  lg$Muestra <- ord_m(lg$Muestra)
   ggplot(lg, aes(x = Muestra, y = Valor, fill = Muestra)) +
     geom_col(width = .6, show.legend = FALSE) +
     geom_hline(data = um, aes(yintercept = Umbral),
                linetype = "dashed", color = ROJO, linewidth = .8) +
-    facet_wrap(~Metrica, scales = "free_y",
+    facet_wrap(~Metrica, scales = "free_y", ncol = 1,
                labeller = labeller(Metrica = c(Contigs = "N.º de contigs (< 200)",
                                                N50_kb = "N50 en kb (> 50)",
                                                Profundidad = "Profundidad X (≥ 30)"))) +
     scale_fill_manual(values = rep(PAL, 9)[seq_len(nrow(df))]) +
-    labs(x = "", y = "") + theme_minimal(base_size = 12) +
+    labs(x = "", y = "") + theme_minimal(base_size = 12) + eje45 +
+    theme(strip.text = element_text(face = "bold"))
+}
+```
+
+```{r p3_plot2, fig.cap="Figura 3b. Tamaño del genoma ensamblado, contenido de GC y contigs de 1 kb o más, por muestra.", eval=hay(d$ensamblado), fig.height=8.5}
+df <- d$ensamblado
+cols <- intersect(c("Tamano_Mb", "GC", "Contigs_1kb"), names(df))
+cols <- cols[vapply(cols, function(cc) any(!is.na(df[[cc]])), logical(1))]
+if (length(cols)) {
+  lg <- do.call(rbind, lapply(cols, function(cc)
+    data.frame(Muestra = df$Muestra, Metrica = cc, Valor = as.numeric(df[[cc]]))))
+  lg$Muestra <- ord_m(lg$Muestra)
+  lg$Metrica <- factor(lg$Metrica, levels = cols)
+  ggplot(lg, aes(x = Muestra, y = Valor, fill = Muestra)) +
+    geom_col(width = .6, show.legend = FALSE) +
+    geom_text(aes(label = round(Valor, 1)), vjust = -.35, size = 2.6) +
+    facet_wrap(~Metrica, scales = "free_y", ncol = 1,
+               labeller = labeller(Metrica = c(Tamano_Mb = "Tamaño del ensamblado (Mb)",
+                                               GC = "Contenido de GC (%)",
+                                               Contigs_1kb = "Contigs de 1 kb o más"))) +
+    scale_fill_manual(values = rep(PAL, 9)[seq_len(nrow(df))]) +
+    scale_y_continuous(expand = expansion(mult = c(0, .15))) +
+    labs(x = "", y = "") + theme_minimal(base_size = 12) + eje45 +
     theme(strip.text = element_text(face = "bold"))
 }
 ```
@@ -179,18 +279,19 @@ if (hay(d$anotacion)) {
 } else sin_datos("No se importaron resultados de anotación.")
 ```
 
-```{r p4_plot, fig.cap="Figura 4. Genes codificantes (CDS) y proporción con función asignada.", eval=hay(d$anotacion), fig.height=4}
+```{r p4_plot, fig.cap="Figura 4. Genes codificantes (CDS) y proporción con función asignada.", eval=hay(d$anotacion), fig.height=5}
 df <- d$anotacion
 if ("CDS" %in% names(df)) {
   df$Con_funcion <- df$CDS - (df$Hipoteticos %||% 0)
   lg <- rbind(
     data.frame(Muestra = df$Muestra, Tipo = "Con función asignada", n = df$Con_funcion),
     data.frame(Muestra = df$Muestra, Tipo = "Hipotéticos",          n = df$Hipoteticos))
+  lg$Muestra <- ord_m(lg$Muestra)
   ggplot(lg, aes(x = Muestra, y = n, fill = Tipo)) +
     geom_col(width = .6) +
     scale_fill_manual(values = c("Con función asignada" = AZUL, "Hipotéticos" = "#AEB6BF")) +
     labs(title = "Composición de los CDS anotados", y = "N.º de genes", x = "") +
-    theme_minimal(base_size = 13) + theme(legend.position = "bottom")
+    theme_minimal(base_size = 13) + eje45 + theme(legend.position = "bottom")
 }
 ```
 
@@ -198,71 +299,139 @@ if ("CDS" %in% names(df)) {
 
 # Paso 5 · Resistoma
 
-> Herramientas: **Metagenomic Read Mapping (BV-BRC/CARD)** y **RGI** en la anotación
-> Clasificación: MDR > 3 grupos · XDR > 10 grupos · PDR todos los grupos
+> Herramienta: **Metagenomic Read Mapping (BV-BRC/CARD)** — genes de resistencia detectados en las lecturas de cada muestra (resistoma genotípico).
 
-```{r p5_sir, results='asis'}
-if (hay(d$amr_sir)) {
-  cat("## Perfil fenotípico predicho (antibiograma in silico)\n\n")
-  s <- d$amr_sir
-  abs_all <- sort(unique(s$Antibiotico))
-  ms <- sort(unique(s$Muestra))
-  m <- matrix("", length(abs_all), length(ms), dimnames = list(abs_all, ms))
-  for (i in seq_len(nrow(s))) m[s$Antibiotico[i], s$Muestra[i]] <- s$Prediccion[i]
-  df_sir <- data.frame(Antibiótico = rownames(m), m, check.names = FALSE)
-  k <- kable(df_sir, row.names = FALSE) |>
-    kable_styling(bootstrap_options = c("striped","bordered"), full_width = FALSE)
-  for (j in seq_along(ms))
-    k <- column_spec(k, j + 1,
-      background = ifelse(m[, j] == "R", "#fadbd8",
-                   ifelse(m[, j] == "S", "#d5f5e3", "#fdebd0")),
-      bold = TRUE)
-  print(k)
-  nR <- apply(m, 2, function(cc) sum(cc == "R"))
-  cat("\n**Antibióticos con resistencia predicha:** ",
-      paste(paste0(names(nR), ": ", nR), collapse = " · "), "\n\n", sep = "")
+```{r p5_prep}
+hay_res <- hay(d$resistoma) && all(c("Gen", "Muestra", "Antibiotico") %in% names(d$resistoma))
+PAL_RES <- c("Betalactámicos" = "#C55A11", "Aminoglucósidos" = "#00B0F0", "Tetraciclinas" = "#A6A6A6",
+    "Fluoroquinolonas" = "#FFC000", "Macrólidos" = "#7030A0", "Sulfonamidas" = "#002060",
+    "Glicopéptidos" = "#ED7D31", "Polimixinas" = "#92D050", "Fosfomicina" = "#00B050",
+    "Fenicoles" = "#FF6699", "Trimetoprim" = "#C00000", "Rifamicinas" = "#7F6000",
+    "Desinfectantes" = "#00807F", "Bomba de expulsión (multidrogas)" = "#2F5597",
+    "Otros" = "#843C0C", "Sin clasificar" = "#7F7F7F")
+gen_corto <- function(g) {
+    l <- nchar(g) > 30
+    s <- sub(" (with )?mutation.*$| conferring.*$", "", g[l])
+    g[l] <- paste0(sub("^([A-Z])[a-z]+ ", "\\1. ", sub(" serovar [A-Za-z]+", "", s)), " (mut.)")
+    g }
+if (hay_res) {
+  rs5 <- d$resistoma
+  rs5$Antibiotico[is.na(rs5$Antibiotico) | !nzchar(rs5$Antibiotico)] <- "Sin clasificar"
+  cl5 <- c(intersect(names(PAL_RES), rs5$Antibiotico), sort(setdiff(rs5$Antibiotico, names(PAL_RES))))
+  extra <- setdiff(cl5, names(PAL_RES))
+  if (length(extra)) PAL_RES <- c(PAL_RES, setNames(grDevices::hcl.colors(length(extra), "Dark 3"), extra))
+  gen5 <- unique(rs5[, c("Gen", "Antibiotico")]); gen5 <- gen5[!duplicated(gen5$Gen), ]
+  gen5 <- gen5[order(match(gen5$Antibiotico, cl5), gen5$Gen), ]
+  ms5 <- levels(ord_m(d$muestras %||% unique(rs5$Muestra)))
 }
 ```
 
-```{r p5_genes, results='asis'}
+```{r p5_mapa, fig.cap="Figura 4b. Resistoma completo: genes de resistencia presentes en cada cepa. Cada columna es un gen y el color indica la familia de antibióticos o el mecanismo; en blanco, gen ausente.", eval=hay_res, fig.width=max(11, 2.2 + 0.2 * nrow(gen5)), fig.height=max(5.5, 3.6 + 0.24 * length(ms5))}
+lg <- expand.grid(Gen = gen5$Gen, Muestra = ms5, stringsAsFactors = FALSE)
+lg$Familia <- gen5$Antibiotico[match(lg$Gen, gen5$Gen)]
+lg$Familia[!(paste(lg$Gen, lg$Muestra) %in% paste(rs5$Gen, rs5$Muestra))] <- "Ausente"
+lg$Gen <- factor(lg$Gen, levels = gen5$Gen)
+lg$Muestra <- factor(lg$Muestra, levels = rev(ms5))
+lg$Familia <- factor(lg$Familia, levels = c("Ausente", cl5))
+ggplot(lg, aes(x = Gen, y = Muestra, fill = Familia)) +
+  geom_tile(color = "#D9D9D9", linewidth = .3) +
+  scale_fill_manual(values = c(Ausente = "white", PAL_RES[cl5]), drop = FALSE, name = "Familia / Mecanismo") +
+  scale_x_discrete(position = "top", labels = gen_corto, expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(), panel.border = element_rect(fill = NA, color = "black", linewidth = .6),
+        axis.text.x.top = element_text(angle = 90, hjust = 0, vjust = .5, face = "bold.italic", size = 8.5, color = "black"),
+        axis.text.y = element_text(face = "bold", size = 9, color = "black"),
+        legend.position = "bottom", legend.title = element_text(face = "bold", size = 9),
+        legend.text = element_text(size = 8.5), legend.key = element_rect(color = "#BFBFBF"),
+        legend.key.size = unit(13, "pt")) +
+  guides(fill = guide_legend(nrow = 3, byrow = TRUE))
+```
+
+```{r p5_tablas, results='asis', eval=hay_res}
+n_m <- length(ms5)
+cat("\n## Genes de resistencia por cepa\n\n")
+res_m <- do.call(rbind, lapply(ms5, function(m) {
+  x <- rs5[rs5$Muestra == m, ]
+  g <- gen5$Gen[gen5$Gen %in% x$Gen]
+  data.frame(Muestra = m, Genes = length(g), Familias = length(unique(x$Antibiotico)),
+             `Genes detectados` = paste(gen_corto(g), collapse = ", "),
+             check.names = FALSE, stringsAsFactors = FALSE)
+}))
+print(tabla(res_m, row.names = FALSE))
+fr <- aggregate(Muestra ~ Gen + Antibiotico, data = unique(rs5[, c("Gen", "Antibiotico", "Muestra")]), FUN = length)
+fr <- fr[order(match(fr$Antibiotico, cl5), -fr$Muestra, fr$Gen), ]
+fr$Pct <- round(100 * fr$Muestra / n_m, 0)
+cat("\n## Frecuencia de cada gen\n\n")
+print(tabla(fr, row.names = FALSE,
+            col.names = c("Gen", "Familia / mecanismo", "Cepas con el gen", "% de cepas")))
+det <- rs5[order(ord_m(rs5$Muestra), match(rs5$Antibiotico, cl5), rs5$Gen),
+           c("Muestra", setdiff(names(rs5), "Muestra")), drop = FALSE]
+cat("\n<details><summary><b>Ver el detalle completo: ", nrow(det), " detecciones gen–cepa</b></summary>\n\n", sep = "")
+print(tabla(det, digits = 2, row.names = FALSE))
+cat("\n</details>\n\n")
+```
+
+```{r p5_genes, results='asis', eval=!hay_res}
 if (hay(d$resfinder_df)) {
   cat("## Genes de resistencia detectados\n\n")
-  df <- d$resfinder_df
-  if ("Antibiotico" %in% names(df)) {
-    tb <- as.data.frame(table(Clase = df$Antibiotico), stringsAsFactors = FALSE)
-    tb <- tb[order(-tb$Freq), ]
-    print(tabla(tb, col.names = c("Clase de antibiótico", "N.º de genes")))
-    ng <- length(unique(df$Antibiotico[df$Antibiotico != "Otros"]))
-    clasif <- if (ng > 10) "**XDR**" else if (ng > 3) "**MDR**" else "No MDR"
-    cat("\n> **Clasificación:** ", clasif, " — ", ng,
-        " grupos de antibióticos afectados.\n\n", sep = "")
-  }
-  cat("\n### Detalle de genes\n\n")
-  print(tabla(utils::head(df, 60), digits = 2))
-} else if (!hay(d$amr_sir)) sin_datos("No se importaron datos de resistoma.")
+  print(tabla(d$resfinder_df, digits = 2))
+} else sin_datos("No se importaron datos de resistoma.")
 ```
 
-```{r p5_plot, fig.cap="Figura 5. Genes de resistencia por clase de antibiótico.", eval=hay(d$resfinder_df)}
-df <- d$resfinder_df
-if ("Antibiotico" %in% names(df)) {
-  tb <- as.data.frame(table(Clase = df$Antibiotico), stringsAsFactors = FALSE)
-  ggplot(tb, aes(x = reorder(Clase, Freq), y = Freq, fill = Freq)) +
-    geom_col() + coord_flip() +
-    scale_fill_gradient(low = "#F5B7B1", high = "#C0392B") +
-    labs(title = "Genes de resistencia por clase", x = "", y = "N.º de genes") +
-    theme_minimal(base_size = 12) + theme(legend.position = "none")
-}
+```{r p5_plot, fig.cap="Figura 4c. Número de genes de resistencia distintos por familia de antibióticos o mecanismo (todas las cepas).", eval=hay_res}
+tb <- as.data.frame(table(Clase = gen5$Antibiotico), stringsAsFactors = FALSE)
+ggplot(tb, aes(x = reorder(Clase, Freq), y = Freq, fill = Clase)) +
+  geom_col() + coord_flip() + geom_text(aes(label = Freq), hjust = -0.3, size = 3.6) +
+  scale_fill_manual(values = PAL_RES) + scale_y_continuous(expand = expansion(mult = c(0, .08))) +
+  labs(x = "", y = "N.º de genes") +
+  theme_minimal(base_size = 12) + theme(legend.position = "none")
 ```
 
 ---
 
 # Paso 6 · Alineamiento de secuencias
 
-> Herramientas: **BLAST/BBH (BV-BRC)** · MUSCLE/Clustal Omega (EBI)
+> Herramientas: **CodonTree (BV-BRC)** — alineamiento múltiple de genes core (MAFFT) · BLAST/BBH · MUSCLE/Clustal Omega (EBI)
+
+```{r p6_core, results='asis'}
+hay_p <- hay_mi(d$alin_prot); hay_n <- hay_mi(d$alin_nt)
+resumen_mi <- function(mi, unidad) {
+  dd <- mi$dif[upper.tri(mi$dif)]
+  data.frame(Alineamiento = unidad,
+             Cepas = nrow(mi$ident),
+             Posiciones = format(mi$largo, big.mark = ","),
+             `Identidad mínima (%)` = sprintf("%.4f", min(mi$ident, na.rm = TRUE)),
+             `Diferencias entre pares (mín – mediana – máx)` =
+               paste(min(dd), stats::median(dd), max(dd), sep = " – "),
+             `Pares idénticos` = paste0(sum(dd == 0), " de ", length(dd)),
+             check.names = FALSE, stringsAsFactors = FALSE)
+}
+if (hay_p || hay_n) {
+  cat("BV-BRC alinea los genes de copia única compartidos por todas las cepas (hasta 100)",
+      "para construir la filogenia del paso 8. De ese alineamiento se calcula, para cada",
+      "par de cepas, el número de posiciones distintas (sin contar huecos).\n\n")
+  print(tabla(rbind(if (hay_p) resumen_mi(d$alin_prot, "Proteínas (aminoácidos)"),
+                    if (hay_n) resumen_mi(d$alin_nt,   "Nucleótidos"))))
+  cat("\n")
+}
+```
+
+```{r p6_prot, fig.cap="Figura 5. Matriz de diferencias entre cepas — proteínas de los genes core. Cada celda indica el número de aminoácidos distintos entre el par.", eval=hay_p, fig.width=9.5, fig.height=8.2}
+heat_ident(d$alin_prot, "aminoácidos")
+```
+
+```{r p6_nt, fig.cap="Figura 6. Matriz de diferencias entre cepas — nucleótidos de los genes core. Cada celda indica el número de nucleótidos distintos entre el par.", eval=hay_n, fig.width=9.5, fig.height=8.2}
+heat_ident(d$alin_nt, "nucleótidos")
+```
 
 ```{r p6, results='asis'}
 if (hay(d$alineamiento)) {
+  cat("## Comparaciones registradas\n\n")
   print(tabla(d$alineamiento, digits = 2))
+} else if (hay_p || hay_n) {
+  invisible(NULL)
 } else if (!is.null(d$pangenoma)) {
   cat("El alineamiento se resolvió mediante **hits bidireccionales (BBH)** dentro del",
       "análisis de genómica comparativa (paso 9): se alinearon",
@@ -286,7 +455,7 @@ if (hay(d$mlst)) {
 } else sin_datos("No se importaron resultados de MLST.")
 ```
 
-```{r p7_plot, fig.cap="Figura 6. Distribución de Sequence Types.", eval=hay(d$mlst), fig.height=3.6}
+```{r p7_plot, fig.cap="Figura 7. Distribución de Sequence Types.", eval=hay(d$mlst), fig.height=3.6}
 tb <- as.data.frame(table(ST = d$mlst$ST), stringsAsFactors = FALSE)
 ggplot(tb, aes(x = ST, y = Freq, fill = ST)) +
   geom_col(width = .45, show.legend = FALSE) +
@@ -313,7 +482,7 @@ if (hay_arbol) {
 } else sin_datos("Aún no se ha importado el árbol filogenético.")
 ```
 
-```{r p8_arbol, fig.cap="Figura 6. Árbol filogenético de máxima verosimilitud (genes core).", eval=hay_arbol, fig.height=5.4}
+```{r p8_arbol, fig.cap="Figura 8. Árbol filogenético de máxima verosimilitud (genes core).", eval=hay_arbol, fig.height=alto(5.4, 0.25)}
 p <- tryCatch(
   plot_newick(d$newick, titulo = NULL,
               resaltar  = d$resaltar_arbol %||% d$muestras,
@@ -345,6 +514,10 @@ if (!is.null(d$pangenoma)) {
     Genes = c(pg$total %||% NA, pg$core %||% NA,
               pg$accesorios %||% NA, pg$unicos %||% NA))
   df$`%` <- round(100 * df$Genes / (pg$total %||% NA), 1)
+  if (!is.null(pg$n_genomas))
+    cat("Comparación de **", pg$n_genomas, " genomas** contra una referencia común",
+        if (!is.null(pg$n_lotes) && pg$n_lotes > 1)
+          paste0(" (", pg$n_lotes, " lotes combinados por ANbio)") else "", ".\n\n", sep = "")
   print(tabla(df))
   if (!is.na(pg$core %||% NA) && !is.na(pg$total %||% NA))
     cat("\n> El **", round(100 * pg$core / pg$total, 1),
@@ -352,7 +525,7 @@ if (!is.null(d$pangenoma)) {
 } else sin_datos("No se importaron datos de genómica comparativa.")
 ```
 
-```{r p9_plot, fig.cap="Figura 7. Estructura del pangenoma.", eval=!is.null(d$pangenoma), fig.height=4.2}
+```{r p9_plot, fig.cap="Figura 9. Estructura del pangenoma.", eval=!is.null(d$pangenoma), fig.height=4.2}
 pg <- d$pangenoma
 df <- data.frame(Categoria = c("Core","Accesorios","Únicos"),
                  Genes = c(pg$core %||% 0, pg$accesorios %||% 0, pg$unicos %||% 0))
@@ -419,7 +592,7 @@ tabla(data.frame(
             "6 Alineamiento","7 MLST","8 Filogenia","9 Comparativa"),
   Herramienta = c("Fastq Utilities (FastQC)","Kraken2","Assembly Service (Unicycler)",
                   "Genome Annotation (RASTtk)","Metagenomic Read Mapping (CARD) + RGI",
-                  "BLAST / BBH","MLST (esquema Pasteur)","CodonTree (RAxML)",
+                  "CodonTree (alineamiento de genes core)","MLST (esquema Pasteur)","CodonTree (RAxML)",
                   "Proteome Comparison"),
   Plataforma = c("BV-BRC","Galaxy","BV-BRC","BV-BRC","BV-BRC","BV-BRC","Galaxy","BV-BRC","BV-BRC"),
   stringsAsFactors = FALSE))

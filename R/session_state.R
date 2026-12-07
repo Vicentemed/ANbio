@@ -42,6 +42,7 @@ state_save <- function(rv) {
       ani          = rv$ani,
       resfinder_df = rv$resfinder_df,
       ebi_result   = rv$ebi_result,
+      alin_nt      = rv$alin_nt,
       muestras     = rv$muestras,
       fastq_dir    = rv$fastq_dir,
       fastq_files  = rv$fastq_files,
@@ -121,7 +122,9 @@ session_payload <- function(rv, proyecto = list()) {
     amr_sir      = rv$amr_sir,
     anotacion    = rv$anotacion,
     pangenoma    = rv$pangenoma,
-    newick       = rv$newick
+    newick       = rv$newick,
+    ebi_result   = rv$ebi_result,
+    alin_nt      = rv$alin_nt
   )
 }
 
