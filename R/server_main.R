@@ -122,6 +122,53 @@ server <- function(input, output, session) {
   poll_timer    <- reactiveTimer(45000)   # sondeo de estado de jobs
   sidebar_timer <- reactiveTimer(15000)   # refresca elapsed-time en sidebar
 
+  # ─── Tablas por muestra reconstruidas de los resultados guardados ───
+  # La anotación, el antibiograma predicho y el resistoma se acumulaban solo
+  # al importar y se perdían al reiniciar (y del resistoma quedaba únicamente
+  # la última muestra). Se rehacen desde rv$job_results, que sí se guarda.
+  observe({
+    jr <- rv$job_results; ms <- rv$muestras
+    if (!length(jr) || !length(ms)) return()
+    isolate({
+      mu <- list(); for (j in rv$jobs) mu[[j$job_id]] <- j$muestra %||% ""
+      anot <- list(); sir <- list(); resi <- list()
+      for (id in names(jr)) {
+        r <- jr[[id]]; ty <- r$parsed$type %||% ""; d <- r$parsed$data
+        m <- as.character(r$muestra %||% mu[[id]] %||% "")[1]
+        if (is.na(m) || !(m %in% ms)) next
+        if (ty == "anotacion" && is.list(d)) {
+          anot[[m]] <- data.frame(Muestra = m, CDS = d$cds %||% NA,
+            rRNA = d$rrna %||% NA, tRNA = d$trna %||% NA,
+            Hipoteticos = d$hypo %||% NA, Pct_funcion = d$funcion_pct %||% NA,
+            Completitud = d$completitud %||% NA,
+            Contaminacion = d$contaminacion %||% NA, stringsAsFactors = FALSE)
+          st <- r$contents[["amr-sir.txt"]]
+          if (!is.null(st)) {
+            s <- tryCatch(parse_amr_sir(st), error = function(e) NULL)
+            if (is.data.frame(s) && nrow(s)) { s$Muestra <- m; sir[[m]] <- s }
+          }
+        } else if (ty == "resistoma" && is.data.frame(d) && nrow(d)) {
+          d$Muestra <- m; resi[[m]] <- d
+        }
+      }
+      junta <- function(l) if (length(l)) {
+        cols <- Reduce(intersect, lapply(l, names))
+        x <- do.call(rbind, lapply(l, function(z) z[, cols, drop = FALSE]))
+        rownames(x) <- NULL; x } else NULL
+      a <- junta(anot); s <- junta(sir); g <- junta(resi)
+      if (!is.null(a) && !identical(a, rv$anotacion)) rv$anotacion <- a
+      if (!is.null(s) && !identical(s, rv$amr_sir))   rv$amr_sir   <- s
+      if (!is.null(g) && !identical(g, rv$resistoma)) rv$resistoma <- g
+    })
+  })
+
+  # La casilla "Etapa completada" de cada pestaña refleja el estado real
+  observe({
+    comp <- rv$completados
+    for (pid in names(comp))
+      updateCheckboxInput(session, paste0("chk_", pid), value = isTRUE(comp[[pid]]))
+  })
+
   # ─── Etapas: herramienta, estado y dependencias ────────────
   # Herramienta que el análisis automático usa en cada etapa por muestra.
   # Las etapas globales (una sola salida para toda la sesión) son la
@@ -360,15 +407,38 @@ server <- function(input, output, session) {
              (!is.null(rv$job_results[[j$job_id]]) &&
               !resultado_global_valido(rv$job_results[[j$job_id]])))) ||
            # ... o con árbol pero sin el alineamiento de la etapa 6
-           (!isTRUE(j$reimportado_alin) && is.null(rv$ebi_result) &&
+           (((!isTRUE(j$reimportado_alin) && is.null(rv$ebi_result)) ||
+             (!isTRUE(j$reimportado_nt)   && is.null(rv$alin_nt))) &&
             grepl("^filogenia_auto", j$output_file %||% "") &&
             resultado_global_valido(rv$job_results[[j$job_id]])))) {
         rv$job_results[[j$job_id]] <- NULL
         rv$jobs[[i]]$reimportado_alin <- TRUE
+        rv$jobs[[i]]$reimportado_nt   <- TRUE
         rv$jobs[[i]]$reimportado <- TRUE
         rv$jobs[[i]]$fetch_tries <- 0L
         rv$jobs[[i]]$status      <- "completed"
         j <- rv$jobs[[i]]
+      }
+
+      # c) Envío global repetido (reintento "_rN") que sigue corriendo cuando
+      #    otro envío de la misma salida ya dio un resultado válido: se deja de
+      #    seguir, para que la etapa no aparezca "activa" con el análisis hecho.
+      if (isTRUE(j$platform == "bvbrc") && isTRUE(j$status %in% ST_ACTIVO) &&
+          grepl("^(filogenia_auto|comparativa_auto_[0-9]+)(_r[0-9]+)?$", j$output_file %||% "")) {
+        base_j <- sub("_r[0-9]+$", "", j$output_file)
+        hay_ok <- any(vapply(rv$jobs, function(o)
+          !identical(o$job_id, j$job_id) && isTRUE(o$platform == "bvbrc") &&
+          identical(sub("_r[0-9]+$", "", o$output_file %||% ""), base_j) &&
+          isTRUE(o$status %in% ST_FIN) &&
+          resultado_global_valido(rv$job_results[[o$job_id]]), logical(1)))
+        if (hay_ok) {
+          rv$jobs[[i]]$status <- "omitido"
+          alog("INFO", paste0("[BVBRC] ", j$label, ": envío repetido, se deja de seguir"),
+               paste0("Otra corrida de ", base_j, " ya dio resultado. El job puede seguir ",
+                      "en BV-BRC; su salida no se usará."))
+          tryCatch(state_save(rv), error = function(e) NULL)
+          next
+        }
       }
 
       # ── Reintento automático ─────────────────────────────────────────────────
@@ -873,6 +943,7 @@ server <- function(input, output, session) {
     rv$ani          <- st$ani          %||% rv$ani
     rv$resfinder_df <- st$resfinder_df
     rv$ebi_result   <- st$ebi_result
+    rv$alin_nt      <- st$alin_nt
     rv$muestras     <- st$muestras     %||% rv$muestras
     rv$fastq_dir    <- st$fastq_dir
     rv$fastq_files  <- st$fastq_files  %||% rv$fastq_files
@@ -1774,6 +1845,22 @@ server <- function(input, output, session) {
   })
 
   output$plot_anotacion <- renderPlotly({
+    an <- rv$anotacion
+    if (is.data.frame(an) && nrow(an) && any(!is.na(an$CDS))) {
+      nat <- function(x) factor(x, levels = unique(x[order(suppressWarnings(
+        as.numeric(sub("[^0-9].*$", "", x))), x)]))
+      hip <- ifelse(is.na(an$Hipoteticos), 0, an$Hipoteticos)
+      lg <- rbind(
+        data.frame(Muestra = an$Muestra, Tipo = "Con función asignada", Genes = an$CDS - hip),
+        data.frame(Muestra = an$Muestra, Tipo = "Hipotéticos", Genes = hip))
+      lg$Muestra <- nat(lg$Muestra)
+      p <- ggplot(lg, aes(x = Muestra, y = Genes, fill = Tipo)) + geom_col(width = .65) +
+        scale_fill_manual(values = c("Con función asignada" = "#2E86C1", "Hipotéticos" = "#AEB6BF")) +
+        labs(title = "Genes codificantes (CDS) por muestra", x = "", y = "N.º de genes", fill = "") +
+        theme_minimal(base_size = 12) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1))
+      return(ggplotly(p) %>% layout(legend = list(orientation = "h", y = -0.35)))
+    }
     txt <- input$anot_cog
     df  <- tryCatch({
       if(!is.null(txt)&&nchar(trimws(txt))>10){
@@ -1788,16 +1875,77 @@ server <- function(input, output, session) {
     ggplotly(p)
   })
   output$resumen_anotacion <- renderUI({
+    an <- rv$anotacion
+    if (is.data.frame(an) && nrow(an) && any(!is.na(an$CDS))) {
+      med <- function(x) stats::median(x, na.rm = TRUE)
+      celda <- function(v, e) column(6, div(class = "metric-value", v), div(class = "metric-label", e))
+      return(div(
+        fluidRow(celda(format(round(med(an$CDS)), big.mark = ","), "CDS (mediana)"),
+                 celda(paste0(round(med(an$Pct_funcion), 1), "%"), "Con función")),
+        fluidRow(celda(round(med(an$rRNA)), "ARNr"), celda(round(med(an$tRNA)), "ARNt")),
+        div(style = "font-size:11px;color:#888;text-align:center;margin-top:6px;",
+            paste0("Mediana de ", nrow(an), " muestras · CDS entre ",
+                   format(min(an$CDS, na.rm = TRUE), big.mark = ","), " y ",
+                   format(max(an$CDS, na.rm = TRUE), big.mark = ",")))))
+    }
     div(fluidRow(column(6,div(class="metric-value",ifelse(is.na(input$anot_cds),"—",format(input$anot_cds,big.mark=","))),div(class="metric-label","CDS")),column(6,div(class="metric-value",ifelse(is.na(input$anot_funcion),"—",paste0(input$anot_funcion,"%"))),div(class="metric-label","Con función"))),fluidRow(column(6,div(class="metric-value",ifelse(is.na(input$anot_rrna),"—",input$anot_rrna)),div(class="metric-label","ARNr")),column(6,div(class="metric-value",ifelse(is.na(input$anot_trna),"—",input$anot_trna)),div(class="metric-label","ARNt"))))
   })
 
   output$tabla_resistencia <- renderDT({
-    df <- rv$resfinder_df
+    df <- rv$resistoma
+    if (is.data.frame(df) && nrow(df))
+      df <- df[, c("Muestra", setdiff(names(df), "Muestra")), drop = FALSE]
+    else df <- rv$resfinder_df
     if(is.null(df)||!is.data.frame(df)||nrow(df)==0)
       return(empty_dt("Sin genes de resistencia aún — ejecuta el resistoma (MetagenomicReadMapping / ResFinder)."))
     datatable(df,editable=TRUE,rownames=FALSE,options=list(dom='tp',pageLength=15,scrollX=TRUE))
   })
   output$plot_resistoma <- renderPlotly({
+    rs <- rv$resistoma
+    if (is.data.frame(rs) && nrow(rs) && all(c("Gen", "Muestra") %in% names(rs))) {
+      # Resistoma completo: cepas (filas) x genes (columnas), color = familia / mecanismo
+      pal <- c("Betalactámicos" = "#C55A11", "Aminoglucósidos" = "#00B0F0", "Tetraciclinas" = "#A6A6A6",
+    "Fluoroquinolonas" = "#FFC000", "Macrólidos" = "#7030A0", "Sulfonamidas" = "#002060",
+    "Glicopéptidos" = "#ED7D31", "Polimixinas" = "#92D050", "Fosfomicina" = "#00B050",
+    "Fenicoles" = "#FF6699", "Trimetoprim" = "#C00000", "Rifamicinas" = "#7F6000",
+    "Desinfectantes" = "#00807F", "Bomba de expulsión (multidrogas)" = "#2F5597",
+    "Otros" = "#843C0C", "Sin clasificar" = "#7F7F7F")
+      corto <- function(g) {
+    l <- nchar(g) > 30
+    s <- sub(" (with )?mutation.*$| conferring.*$", "", g[l])
+    g[l] <- paste0(sub("^([A-Z])[a-z]+ ", "\\1. ", sub(" serovar [A-Za-z]+", "", s)), " (mut.)")
+    g }
+      nat <- function(x) unique(x[order(suppressWarnings(as.numeric(sub("[^0-9].*$", "", x))), x)])
+      ms <- nat(rv$muestras)
+      if (!("Antibiotico" %in% names(rs))) rs$Antibiotico <- NA_character_
+      rs$Antibiotico[is.na(rs$Antibiotico) | !nzchar(rs$Antibiotico)] <- "Sin clasificar"
+      cl <- c(intersect(names(pal), rs$Antibiotico), sort(setdiff(rs$Antibiotico, names(pal))))
+      extra <- setdiff(cl, names(pal))
+      if (length(extra)) pal <- c(pal, setNames(grDevices::hcl.colors(length(extra), "Dark 3"), extra))
+      gen <- unique(rs[, c("Gen", "Antibiotico")]); gen <- gen[!duplicated(gen$Gen), ]
+      gen <- gen[order(match(gen$Antibiotico, cl), gen$Gen), ]
+      k <- length(cl)
+      z <- matrix(0, length(ms), nrow(gen))
+      idx <- cbind(match(rs$Muestra, ms), match(rs$Gen, gen$Gen))
+      idx <- idx[stats::complete.cases(idx), , drop = FALSE]
+      z[idx] <- match(gen$Antibiotico[idx[, 2]], cl)
+      txt <- matrix(paste0("<b>", ms[row(z)], "</b><br>", gen$Gen[col(z)], "<br>",
+                           gen$Antibiotico[col(z)], ": ", ifelse(z > 0, "presente", "ausente")), nrow(z))
+      cols <- c("#FFFFFF", unname(pal[cl]))
+      esc <- unlist(lapply(seq_along(cols), function(i)
+        list(list((i - 1) / (k + 1), cols[i]), list(i / (k + 1), cols[i]))), recursive = FALSE)
+      return(plot_ly(x = make.unique(corto(gen$Gen)), y = ms, z = z, type = "heatmap",
+                     text = txt, hoverinfo = "text", xgap = 1, ygap = 1,
+                     zmin = -0.5, zmax = k + 0.5, colorscale = esc,
+                     colorbar = list(title = list(text = "Familia / Mecanismo", font = list(size = 11)),
+                                     tickmode = "array", tickvals = 0:k, ticktext = c("Ausente", cl),
+                                     tickfont = list(size = 10), len = 0.9, outlinewidth = 1)) %>%
+        layout(xaxis = list(title = "", side = "top", tickangle = -90, type = "category",
+                            tickfont = list(size = 10), showgrid = FALSE),
+               yaxis = list(title = "", autorange = "reversed", type = "category",
+                            tickfont = list(size = 11), showgrid = FALSE),
+               plot_bgcolor = "#D9D9D9", margin = list(l = 90, t = 150, b = 20)))
+    }
     df <- rv$resfinder_df
     if(is.null(df)||!is.data.frame(df)||nrow(df)==0||!("Antibiotico"%in%names(df)))
       return(empty_plot("Sin datos de resistoma aún — completa la etapa 5."))
@@ -1824,7 +1972,42 @@ server <- function(input, output, session) {
   output$tabla_alineamiento <- renderDT({
     if(nrow(rv$alineamiento)==0) return(empty_dt())
     datatable(rv$alineamiento,editable=TRUE,rownames=FALSE,options=list(dom='t',pageLength=10,scrollX=TRUE)) })
+  # Matriz de identidad calculada del alineamiento múltiple importado
+  matriz_ident <- reactive(tryCatch(matriz_identidad_fasta(rv$ebi_result),
+                                    error = function(e) NULL))
+  # Mapa de calor de una matriz de identidad (list(ident, dif, largo)).
+  # El orden de las cepas sale del agrupamiento por nº de diferencias.
+  heat_ident <- function(mi, unidad) {
+    ord <- tryCatch(stats::hclust(stats::as.dist(mi$dif))$order,
+                    error = function(e) seq_len(nrow(mi$ident)))
+    z <- mi$ident[ord, ord]; d <- mi$dif[ord, ord]
+    txt <- matrix(paste0(rownames(z)[row(z)], " vs ", colnames(z)[col(z)],
+                         "<br>Identidad: ", sprintf("%.4f", z), " %",
+                         "<br>Diferencias: ", d, " ", unidad, " de ",
+                         format(mi$largo, big.mark = ","), " posiciones"), nrow(z))
+    od <- mi$dif[upper.tri(mi$dif)]
+    plotly::plot_ly(x = colnames(z), y = rownames(z), z = z, type = "heatmap",
+                    text = txt, hoverinfo = "text",
+                    colors = c("#F9E79F", "#AED6F1", "#1A5276"),
+                    colorbar = list(title = "% identidad")) |>
+      plotly::layout(
+        title = list(text = paste0(nrow(z), " cepas · ", format(mi$largo, big.mark = ","),
+                                   " posiciones · diferencias entre pares: ",
+                                   min(od), "–", max(od), " ", unidad),
+                     font = list(size = 12)),
+        xaxis = list(title = "", tickangle = -45, type = "category"),
+        yaxis = list(title = "", autorange = "reversed", type = "category"),
+        margin = list(l = 90, b = 90, t = 40))
+  }
+  output$plot_alineamiento_nt <- renderPlotly({
+    mi <- rv$alin_nt
+    if (is.null(mi) || !is.matrix(mi$ident) || nrow(mi$ident) < 2)
+      return(empty_plot("Sin alineamiento de nucleótidos aún — se importa con la filogenia (etapa 8)."))
+    heat_ident(mi, "nucleótidos")
+  })
   output$plot_alineamiento  <- renderPlotly({
+    mi <- matriz_ident()
+    if (!is.null(mi)) return(heat_ident(mi, "aminoácidos"))
     df <- rv$alineamiento
     if(nrow(df)==0||all(is.na(df$Identidad))) return(empty_plot("Sin alineamientos aún — completa la etapa 6."))
     p <- ggplot(df,aes(x=reorder(Par,Identidad),y=Identidad,fill=Identidad))+geom_col()+coord_flip()+
@@ -1883,6 +2066,17 @@ server <- function(input, output, session) {
   })
   output$plot_ani <- renderPlotly({
     df <- rv$ani
+    if (nrow(df) == 0 || all(is.na(df$ANI))) {
+      # Sin ANI calculado: se muestra la identidad de nucleótidos de los genes
+      # core (la medida de parentesco disponible para todas las cepas).
+      mi <- rv$alin_nt
+      if (is.list(mi) && is.matrix(mi$ident) && nrow(mi$ident) >= 2)
+        return(heat_ident(mi, "nucleótidos") %>%
+          layout(title = list(text = paste0("Identidad de nucleótidos en genes core (no es ANI de genoma completo) — ",
+                                            nrow(mi$ident), " cepas, ",
+                                            format(mi$largo, big.mark = ","), " posiciones"),
+                              font = list(size = 12))))
+    }
     if(nrow(df)==0||all(is.na(df$ANI))) return(empty_plot("Sin datos de ANI aún — completa la etapa 9."))
     # Matriz simétrica a partir de los pares reales ingresados/importados
     m <- sort(unique(c(df$Muestra1, df$Muestra2)))
@@ -1895,6 +2089,17 @@ server <- function(input, output, session) {
     plot_ly(z=mat,x=m,y=m,type="heatmap",colorscale=list(c(0,"#FEF9C3"),c(0.5,"#F39C12"),c(1,"#C0392B")),zmin=min(96,min(mat,na.rm=TRUE)),zmax=100,text=round(mat,2),texttemplate="%{text}",colorbar=list(title="ANI (%)"))%>%layout(title="ANI")
   })
   output$plot_pangenoma <- renderPlotly({
+    pg <- rv$pangenoma
+    if (!is.null(pg) && isTRUE((pg$total %||% 0) > 0)) {
+      v <- c(Core = pg$core %||% 0, Accesorios = pg$accesorios %||% 0, `Únicos` = pg$unicos %||% 0)
+      return(plot_ly(labels = names(v), values = unname(v), type = "pie", hole = 0.42,
+                     textinfo = "label+value+percent", sort = FALSE,
+                     marker = list(colors = c("#2ECC71", "#3498DB", "#E74C3C"))) %>%
+        layout(title = list(text = paste0("Pangenoma — ", pg$n_genomas %||% "?", " genomas, ",
+                                          format(pg$total, big.mark = ","), " genes de la referencia"),
+                            font = list(size = 13)),
+               legend = list(orientation = "h")))
+    }
     if(is.na(input$gc_core%||%NA)&&is.na(input$gc_acc%||%NA)&&is.na(input$gc_uniq%||%NA))
       return(empty_plot("Sin datos de pangenoma aún — ingresa/importa core, accesorios y únicos."))
     core<-ifelse(is.na(input$gc_core),0,input$gc_core); acc<-ifelse(is.na(input$gc_acc),0,input$gc_acc); uniq<-ifelse(is.na(input$gc_uniq),0,input$gc_uniq)
@@ -1902,26 +2107,7 @@ server <- function(input, output, session) {
   })
 
   # ─── Reporte ──────────────────────────────────────────────
-  output$preview_reporte <- renderUI({
-    div(h4(icon("file-code")," ",input$rep_titulo),hr(),fluidRow(column(6,p(strong("Proyecto:"),input$proy_nombre)),column(6,p(strong("Organismo:"),input$proy_organismo))),fluidRow(column(6,p(strong("Analista:"),input$rep_autor)),column(6,p(strong("Fecha:"),format(input$rep_fecha,"%d/%m/%Y")))),if(nchar(trimws(input$rep_resumen))>0)div(hr(),h5("Resumen:"),p(input$rep_resumen)),hr(),h5("Secciones:"),tags$ol(lapply(input$rep_secciones,function(s)tags$li(paste0(herramientas_info[[s]]$numero,". ",herramientas_info[[s]]$titulo)))))
-  })
-  observeEvent(input$generar_reporte, {
-    showModal(modalDialog(title="Generando reporte...",tags$p(icon("spinner",class="fa-spin")," Espere..."),footer=NULL))
-    tryCatch({
-      params_rep <- list(titulo=input$rep_titulo,autor=input$rep_autor,fecha=format(input$rep_fecha,"%d de %B de %Y"),proyecto=input$proy_nombre,organismo=input$proy_organismo,institucion=input$proy_institucion,analista=input$proy_analista,resumen=input$rep_resumen,secciones=input$rep_secciones,muestras=if(length(rv$muestras)>0)rv$muestras else "(sin muestras cargadas)",calidad=rv$calidad,calidad_notas=input$calidad_notas,taxonomia=rv$taxonomia,tax_notas=input$tax_notas,ensamblado=rv$ensamblado,ens_notas=input$ens_notas,anot_cds=input$anot_cds,anot_funcion=input$anot_funcion,anot_cog=input$anot_cog,anot_notas=input$anot_notas,res_genes=input$res_genes,res_mutaciones=input$res_mutaciones,res_clasif=input$res_clasif,alineamiento=rv$alineamiento,ali_notas=input$ali_notas,mlst=rv$mlst,mlst_esquema=input$mlst_esquema,mlst_notas=input$mlst_notas,fil_metodo=input$fil_metodo,fil_modelo=input$fil_modelo,fil_bootstrap=input$fil_bootstrap,fil_newick=input$fil_newick,fil_notas=input$fil_notas,ani=rv$ani,gc_core=input$gc_core,gc_acc=input$gc_acc,gc_uniq=input$gc_uniq,gc_notas=input$gc_notas)
-      fmt <- input$rep_formato
-      ext <- switch(fmt,"html_document"=".html","pdf_document"=".pdf","word_document"=".docx")
-      outfile <- file.path(tempdir(),paste0("reporte_bioinformatico_",format(Sys.Date(),"%Y%m%d"),ext))
-      rmarkdown::render(input="reporte_template.Rmd",output_format=fmt,output_file=outfile,params=list(datos=params_rep),envir=new.env(parent=globalenv()),quiet=TRUE)
-      rv$reporte_path <- outfile; removeModal()
-      showNotification("Reporte generado exitosamente.",type="message",duration=5)
-    }, error=function(e){ removeModal(); showNotification(paste("Error:",e$message),type="error",duration=10) })
-  })
-  output$reporte_descarga <- renderUI({ req(rv$reporte_path); if(file.exists(rv$reporte_path)) downloadButton("dl_reporte","Descargar Reporte",class="btn-primary btn-lg",style="width:100%;margin-top:8px;") })
-  output$dl_reporte <- downloadHandler(
-    filename = function(){ ext<-switch(input$rep_formato,"html_document"=".html","pdf_document"=".pdf","word_document"=".docx"); paste0("reporte_bioinformatico_",format(Sys.Date(),"%Y%m%d"),ext) },
-    content  = function(file){ req(rv$reporte_path); file.copy(rv$reporte_path,file) }
-  )
+  # Un solo reporte (reporte_final.Rmd), generado desde "Generar Reporte".
 
   # ============================================================
   # ASISTENTE DE INICIO (carpeta → credenciales → iniciar)
@@ -2099,6 +2285,8 @@ server <- function(input, output, session) {
     rv$anotacion    <- st$anotacion
     rv$pangenoma    <- st$pangenoma
     rv$newick       <- st$newick
+    if (!is.null(st$ebi_result)) rv$ebi_result <- st$ebi_result
+    if (!is.null(st$alin_nt))    rv$alin_nt    <- st$alin_nt
     pr <- st$proyecto %||% list()
     if (nchar(pr$nombre    %||% "")) updateTextInput(session, "proy_nombre",    value = pr$nombre)
     if (nchar(pr$organismo %||% "")) {
@@ -2194,7 +2382,8 @@ server <- function(input, output, session) {
       "4 · Anotación"               = !is.null(rv$anotacion) && nrow(rv$anotacion) > 0,
       "5 · Resistoma"               = (!is.null(rv$resfinder_df) && nrow(rv$resfinder_df) > 0) ||
                                       (!is.null(rv$amr_sir) && nrow(rv$amr_sir) > 0),
-      "6 · Alineamiento"            = nrow(rv$alineamiento) > 0 || !is.null(rv$pangenoma),
+      "6 · Alineamiento"            = nrow(rv$alineamiento) > 0 || !is.null(rv$ebi_result) ||
+                                        !is.null(rv$alin_nt) || !is.null(rv$pangenoma),
       "7 · MLST"                    = nrow(rv$mlst) > 0,
       "8 · Filogenia"               = !is.null(rv$newick) && nchar(trimws(rv$newick %||% "")) > 0,
       "9 · Genómica comparativa"    = !is.null(rv$pangenoma)
@@ -2229,13 +2418,20 @@ server <- function(input, output, session) {
       footer = NULL, easyClose = FALSE))
     tryCatch({
       dat <- list(
-        titulo      = paste0("Reporte de Análisis Bioinformático",
-                             if (nchar(input$proy_nombre %||% "")) paste0(" — ", input$proy_nombre) else ""),
+        titulo      = if (nchar(trimws(input$rep_titulo %||% ""))) input$rep_titulo else
+                        paste0("Reporte de Análisis Bioinformático",
+                               if (nchar(input$proy_nombre %||% "")) paste0(" — ", input$proy_nombre) else ""),
         proyecto    = input$proy_nombre      %||% "",
-        organismo   = input$proy_organismo   %||% input$wiz_organismo %||% "",
-        analista    = input$proy_analista    %||% "",
+        organismo   = if (nchar(input$proy_organismo %||% "")) input$proy_organismo else
+                        input$wiz_organismo %||% "",
+        analista    = if (nchar(trimws(input$rep_autor %||% ""))) input$rep_autor else
+                        input$proy_analista %||% "",
         institucion = input$proy_institucion %||% "LESP Aguascalientes",
-        fecha       = format(Sys.Date(), "%d/%m/%Y"),
+        fecha       = format(input$rep_fecha %||% Sys.Date(), "%d/%m/%Y"),
+        resumen     = input$rep_resumen %||% "",
+        # Matrices de identidad del alineamiento de genes core (etapa 6)
+        alin_prot   = tryCatch(matriz_identidad_fasta(rv$ebi_result), error = function(e) NULL),
+        alin_nt     = rv$alin_nt,
         muestras    = rv$muestras,
         etapas      = etapas_estado(),
         calidad     = if (nrow(rv$calidad)      > 0) rv$calidad      else NULL,
@@ -2244,6 +2440,7 @@ server <- function(input, output, session) {
         anotacion   = rv$anotacion,
         amr_sir     = rv$amr_sir,
         resfinder_df= rv$resfinder_df,
+        resistoma   = rv$resistoma,
         alineamiento= if (nrow(rv$alineamiento) > 0) rv$alineamiento else NULL,
         mlst        = if (nrow(rv$mlst)         > 0) rv$mlst         else NULL,
         ani         = if (nrow(rv$ani)          > 0) rv$ani          else NULL,
@@ -2520,7 +2717,7 @@ server <- function(input, output, session) {
       # y la filogenia quedaba "completada" pero sin árbol en la app.
       # ... y "<salida>_proteins.afa" es el alineamiento múltiple de los
       # genes core con el que se construyó (etapa 6, Alineamiento).
-      PhylogeneticTree        = c("_tree\\.nwk$", "\\.nwk$", "_proteins\\.afa$"),
+      PhylogeneticTree        = c("_tree\\.nwk$", "\\.nwk$", "\\.afa$"),
       CodonTree               = c("_tree\\.nwk$", "\\.nwk$"),
       c(".txt",".tsv",".json")
     )
@@ -2611,6 +2808,16 @@ server <- function(input, output, session) {
         alin = {
           ia <- grep("_proteins\\.afa$", names(contents))
           if (length(ia)) contents[[ia[1]]] else NULL
+        },
+        # Alineamiento de nucleótidos de los mismos genes ("<salida>.afa", ~3 MB):
+        # solo se conserva su matriz de identidad, no el texto.
+        alin_nt = {
+          es_afa <- grepl("\\.afa$", names(contents))
+          inn    <- which(es_afa & !grepl("_proteins\\.afa$", names(contents)))
+          mnt <- if (length(inn)) tryCatch(matriz_identidad_fasta(contents[[inn[1]]]),
+                                           error = function(e) NULL) else NULL
+          contents <- contents[!es_afa]
+          mnt
         }),
       SeqComparison = list(type="genomica",
         data = parse_genome_comparison(pick_content(c("genome_comparison\\.txt$")))),
@@ -2812,6 +3019,17 @@ server <- function(input, output, session) {
       rv$newick <- nwk
 
       # Etapa 6: el alineamiento múltiple de genes core que usó la filogenia
+      mnt <- parsed$alin_nt
+      if (is.list(mnt) && is.matrix(mnt$ident)) {
+        ids <- rownames(mnt$ident)
+        nom <- vapply(ids, function(g) {
+          k <- which(vapply(gids, function(x) identical(as.character(x)[1], g), logical(1)))
+          if (length(k)) names(gids)[k[1]] else g }, character(1))
+        dimnames(mnt$ident) <- dimnames(mnt$dif) <- list(unname(nom), unname(nom))
+        rv$alin_nt <- mnt
+        alog("OK", "[PIPE] Alineamiento de nucleótidos de genes core importado (etapa 6)",
+             paste0(nrow(mnt$ident), " cepas — ", format(mnt$largo, big.mark = ","), " posiciones."))
+      }
       aln <- parsed$alin
       if (is.character(aln) && length(aln) == 1 && grepl("^>", aln)) {
         for (m in names(gids)) {
@@ -3637,12 +3855,12 @@ server <- function(input, output, session) {
       fin <- c("completed", "FINISHED", "ok", "done")
       act <- c("queued", "running", "RUNNING", "QUEUED", "submitted",
                "in_progress", "in-progress", "Q", "R")
-      if (any(vapply(js, function(j) isTRUE(j$status %in% act) ||
-                       (isTRUE(j$status %in% fin) && is.null(res[[j$job_id]])), logical(1))))
-        return("activo")
       if (any(vapply(js, function(j) isTRUE(j$status %in% fin) &&
                        resultado_global_valido(res[[j$job_id]]), logical(1))))
         return("ok")
+      if (any(vapply(js, function(j) isTRUE(j$status %in% act) ||
+                       (isTRUE(j$status %in% fin) && is.null(res[[j$job_id]])), logical(1))))
+        return("activo")
       "falta"
     }
     # n_tot: envíos acumulados (define el sufijo "_rN"). intentos_de: los de
