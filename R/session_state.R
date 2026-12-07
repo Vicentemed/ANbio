@@ -49,7 +49,11 @@ state_save <- function(rv) {
       bvbrc_user   = rv$bvbrc_user,
       # Pipeline automático: sin esto, al reiniciar la app el pipeline quedaba
       # inactivo y las muestras pendientes nunca se enviaban.
-      auto_pipe    = rv$auto_pipe
+      auto_pipe    = rv$auto_pipe,
+      # Resultados globales (comparativa por lotes y árbol): si no se guardan,
+      # se pierden al reiniciar porque sus jobs ya no se vuelven a importar.
+      pangenoma    = rv$pangenoma,
+      newick       = rv$newick
     ), tmp)
     if (!file.rename(tmp, SESSION_STATE_FILE)) {
       file.copy(tmp, SESSION_STATE_FILE, overwrite = TRUE)

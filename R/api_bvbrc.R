@@ -268,6 +268,42 @@ bvbrc_result_ok <- function(token, ws_result_path) {
   isTRUE(ok_success) && n_out > 0
 }
 
+# ---- ¿Qué genomas ya están en la base de datos de BV-BRC? ----
+# Tras terminar una anotación, el genoma tarda en indexarse. Las apps que
+# reciben genome_ids (CodonTree, GenomeComparison) rechazan el envío si
+# alguno aún no existe. Devuelve los ids que SÍ están disponibles.
+bvbrc_genomes_indexed <- function(token, genome_ids) {
+  ids <- unique(as.character(genome_ids))
+  if (!length(ids)) return(character(0))
+  api <- function(url) httr2::request(url) |>
+    httr2::req_headers("Authorization" = token, "Accept" = "application/json") |>
+    httr2::req_timeout(30) |>
+    httr2::req_error(is_error = \(r) FALSE) |>
+    httr2::req_perform()
+  resp <- api(paste0("https://www.bv-brc.org/api/genome/?in(genome_id,(",
+                     paste(ids, collapse = ","),
+                     "))&select(genome_id,patric_cds)&limit(", length(ids) + 5L, ")"))
+  if (httr2::resp_status(resp) != 200) return(character(0))
+  res <- tryCatch(jsonlite::fromJSON(httr2::resp_body_string(resp), simplifyVector = FALSE),
+                  error = \(e) list())
+  # El registro del genoma aparece ANTES que sus genes: se exige además que
+  # el nº de CDS cargados alcance el total declarado (patric_cds). Enviar con
+  # los genes a medias da árboles sin genes compartidos y comparativas rotas.
+  listos <- character(0)
+  for (g in res) {
+    gid <- as.character(g$genome_id %||% ""); esperado <- as.numeric(g$patric_cds %||% NA)
+    if (!nchar(gid) || is.na(esperado) || esperado <= 0) next
+    r2 <- tryCatch(api(paste0("https://www.bv-brc.org/api/genome_feature/?and(eq(genome_id,",
+                              gid, "),eq(annotation,PATRIC),eq(feature_type,CDS))",
+                              "&select(patric_id)&limit(1)")), error = \(e) NULL)
+    if (is.null(r2) || httr2::resp_status(r2) != 200) next
+    cr <- httr2::resp_header(r2, "content-range") %||% ""
+    cargados <- suppressWarnings(as.numeric(sub(".*/", "", cr)))
+    if (!is.na(cargados) && cargados >= esperado) listos <- c(listos, gid)
+  }
+  intersect(ids, listos)
+}
+
 # ---- Estado del job ----
 bvbrc_job_status <- function(token, task_id) {
   # query_tasks([ids]) devuelve { "<id>": {status, app, parameters, ...} }.
